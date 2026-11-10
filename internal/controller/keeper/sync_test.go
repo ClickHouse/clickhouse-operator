@@ -196,6 +196,35 @@ var _ = Describe("UpdateReplica", Ordered, func() {
 	})
 })
 
+var _ = Describe("ReplicaResources", func() {
+	It("should not update an outdated leader reporting unsynced followers", func(ctx context.Context) {
+		log, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		_, err := rec.reconcileClusterRevisions(ctx, log)
+		Expect(err).ToNot(HaveOccurred())
+
+		id := v1.KeeperReplicaID(0)
+		_, err = rec.updateReplica(ctx, log, id)
+		Expect(err).ToNot(HaveOccurred())
+
+		stsKey := types.NamespacedName{Namespace: rec.Cluster.Namespace, Name: rec.Cluster.StatefulSetNameByReplicaID(id)}
+		sts := mustGet[*appsv1.StatefulSet](ctx, rec.GetClient(), stsKey)
+		sts.Status.ObservedGeneration = sts.Generation
+		rec.ReplicaState[id] = replicaState{
+			STS:    sts,
+			Status: serverStatus{ServerState: ModeLeader, Followers: 2, SyncedFollowers: 1},
+		}
+
+		revision := rec.revs.StatefulSetRevision
+		rec.revs.StatefulSetRevision = "sts-v2"
+
+		_, err = rec.reconcileReplicaResources(ctx, log)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(util.GetSpecHashFromObject(mustGet[*appsv1.StatefulSet](ctx, rec.GetClient(), stsKey))).To(Equal(revision))
+	})
+})
+
 var _ = Describe("ActiveReplicaStatus", func() {
 	It("should probe replicas at their Pod IP", func(ctx context.Context) {
 		log, rec, cancelEvents := setupReconciler()
@@ -226,6 +255,56 @@ var _ = Describe("ActiveReplicaStatus", func() {
 		_, err := rec.reconcileActiveReplicaStatus(ctx, log)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dialed).To(ConsistOf(net.JoinHostPort("10.1.2.3", strconv.Itoa(PortNative))))
+	})
+})
+
+var _ = Describe("UpdateStage", func() {
+	var rev controller.RevisionState
+
+	BeforeEach(func() {
+		rev = controller.RevisionState{
+			StatefulSetRevision:   "sts-rev",
+			ConfigurationRevision: "cfg-rev",
+			RestartConfigRevision: "restart-rev",
+		}
+	})
+
+	leader := func(followers, synced int) replicaState {
+		sts := &appsv1.StatefulSet{
+			Generation: 1,
+			Spec: appsv1.StatefulSetSpec{
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{util.AnnotationConfigHash: rev.RestartConfigRevision},
+					},
+				},
+			},
+			Status: appsv1.StatefulSetStatus{ObservedGeneration: 1, ReadyReplicas: 1},
+		}
+		util.AddSpecHashToObject(sts, rev.StatefulSetRevision)
+
+		cfg := &corev1.ConfigMap{}
+		util.AddObjectConfigHash(cfg, rev.ConfigurationRevision)
+
+		return replicaState{
+			STS: sts, CFG: cfg,
+			Status: serverStatus{ServerState: ModeLeader, Followers: followers, SyncedFollowers: synced},
+		}
+	}
+
+	It("should report UpToDate for a leader with synced followers", func() {
+		Expect(leader(2, 2).UpdateStage(rev, 3)).To(Equal(controller.StageUpToDate))
+	})
+
+	It("should report NotReadyUpToDate for a leader with a follower catching up", func() {
+		Expect(leader(2, 1).UpdateStage(rev, 3)).To(Equal(controller.StageNotReadyUpToDate))
+	})
+
+	It("should report NotReadyUpToDate for an outdated leader with a follower catching up", func() {
+		replica := leader(2, 1)
+		util.AddSpecHashToObject(replica.STS, "next-sts-rev")
+
+		Expect(replica.UpdateStage(rev, 3)).To(Equal(controller.StageNotReadyUpToDate))
 	})
 })
 
