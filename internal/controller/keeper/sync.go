@@ -92,6 +92,10 @@ type keeperReconciler struct {
 	HorizontalScaleAllowed bool
 }
 
+func (r *keeperReconciler) totalEnsembleSize() int {
+	return len(r.ReplicaState) + len(r.Cluster.Spec.ExternalPeers)
+}
+
 var keeperConditionTypes = []v1.ConditionType{
 	v1.ConditionTypeReplicaStartupSucceeded,
 	v1.ConditionTypeHealthy,
@@ -328,7 +332,7 @@ func (r *keeperReconciler) reconcileQuorumMembership(_ context.Context, log ctrl
 			"Initial cluster creation, creating %d replicas", requestedReplicas)
 		r.SetCondition(metav1.Condition{Type: v1.ConditionTypeClusterSizeAligned, Status: metav1.ConditionTrue, Reason: v1.ConditionReasonUpToDate, Message: ""})
 
-		for id := range v1.KeeperReplicaID(requestedReplicas) { //nolint:gosec
+		for id := range r.Cluster.ReplicaIDs() {
 			log.Info("creating new replica", "replica_id", id)
 			r.ReplicaState[id] = replicaState{}
 		}
@@ -375,10 +379,21 @@ func (r *keeperReconciler) reconcileQuorumMembership(_ context.Context, log ctrl
 		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
 	}
 
-	// Add single replica in quorum, allocating the first free id.
+	// Add single replica in quorum, allocating the first free id in the cluster's local range.
 	if activeReplicas < requestedReplicas {
-		for id := v1.KeeperReplicaID(1); ; id++ {
-			if _, ok := r.ReplicaState[id]; !ok {
+		for id := range r.Cluster.ReplicaIDs() {
+			if _, ok := r.ReplicaState[id]; !ok && !r.Cluster.IsExternalPeer(id) {
+				log.Info("creating new replica", "replica_id", id)
+				r.GetRecorder().Eventf(r.Cluster, nil, corev1.EventTypeNormal, v1.EventReasonReplicaCreated,
+					v1.EventActionScaling, "Adding new replica %q to the cluster", r.Cluster.HostnameByID(id))
+				r.ReplicaState[id] = replicaState{}
+
+				return chctrl.StepContinue(), nil
+			}
+		}
+
+		for id := v1.KeeperReplicaID(r.Cluster.Spec.ReplicaIDOffset); ; id++ {
+			if _, ok := r.ReplicaState[id]; !ok && !r.Cluster.IsExternalPeer(id) {
 				log.Info("creating new replica", "replica_id", id)
 				r.GetRecorder().Eventf(r.Cluster, nil, corev1.EventTypeNormal, v1.EventReasonReplicaCreated,
 					v1.EventActionScaling, "Adding new replica %q to the cluster", r.Cluster.HostnameByID(id))
@@ -492,8 +507,10 @@ func (r *keeperReconciler) reconcileReplicaResources(ctx context.Context, log ct
 
 	var replicasInStatus []v1.KeeperReplicaID
 
+	totalReplicas := r.totalEnsembleSize()
+
 	for id, state := range r.ReplicaState {
-		stage := state.UpdateStage(r.revs, len(r.ReplicaState))
+		stage := state.UpdateStage(r.revs, totalReplicas)
 		if stage == highestStage {
 			replicasInStatus = append(replicasInStatus, id)
 			continue
@@ -595,6 +612,8 @@ func (r *keeperReconciler) evaluateReplicaConditions() {
 		replicasByMode             = map[string][]v1.KeeperReplicaID{}
 	)
 
+	totalReplicas := r.totalEnsembleSize()
+
 	r.Cluster.Status.ReadyReplicas = 0
 	for id, replica := range r.ReplicaState {
 		idStr := fmt.Sprintf("%d", id)
@@ -603,7 +622,7 @@ func (r *keeperReconciler) evaluateReplicaConditions() {
 			startupErrors[idStr] = *replica.StartupError
 		}
 
-		if !replica.Ready(len(r.ReplicaState)) {
+		if !replica.Ready(totalReplicas) {
 			notReadyIDs = append(notReadyIDs, idStr)
 		} else {
 			r.Cluster.Status.ReadyReplicas++
@@ -648,12 +667,12 @@ func (r *keeperReconciler) evaluateReplicaConditions() {
 	eventReason := v1.EventReasonClusterNotReady
 	eventAction := v1.EventActionBecameNotReady
 
-	switch exists {
-	case 0:
+	switch {
+	case exists == 0:
 		status = metav1.ConditionFalse
 		reason = v1.KeeperConditionReasonNoLeader
 		message = "No replicas"
-	case 1:
+	case totalReplicas == 1:
 		if len(replicasByMode[ModeStandalone]) == 1 {
 			status = metav1.ConditionTrue
 			reason = v1.KeeperConditionReasonStandaloneReady
@@ -664,6 +683,54 @@ func (r *keeperReconciler) evaluateReplicaConditions() {
 			status = metav1.ConditionFalse
 			reason = v1.KeeperConditionReasonNoLeader
 			message = "No replicas in standalone mode"
+		}
+
+	case len(r.Cluster.Spec.ExternalPeers) > 0:
+		requiredFollowersForQuorum := int(math.Ceil(float64(totalReplicas)/2)) - 1
+
+		switch {
+		case len(replicasByMode[ModeStandalone]) > 0:
+			status = metav1.ConditionFalse
+			reason = v1.KeeperConditionReasonInconsistentState
+
+			slices.Sort(replicasByMode[ModeStandalone])
+			message = fmt.Sprintf("Standalone replica in cluster: %v", replicasByMode[ModeStandalone])
+
+		case len(replicasByMode[ModeLeader]) > 1:
+			status = metav1.ConditionFalse
+			reason = v1.KeeperConditionReasonInconsistentState
+
+			slices.Sort(replicasByMode[ModeLeader])
+			message = fmt.Sprintf("Multiple leaders in cluster: %v", replicasByMode[ModeLeader])
+
+		case len(replicasByMode[ModeLeader]) == 1:
+			leaderFollowers := r.ReplicaState[replicasByMode[ModeLeader][0]].Status.Followers
+			if leaderFollowers < requiredFollowersForQuorum {
+				status = metav1.ConditionFalse
+				reason = v1.KeeperConditionReasonNotEnoughFollowers
+				message = fmt.Sprintf("Not enough followers in cluster: %d/%d", leaderFollowers, requiredFollowersForQuorum)
+			} else {
+				status = metav1.ConditionTrue
+				reason = v1.KeeperConditionReasonClusterReady
+				eventType = corev1.EventTypeNormal
+				eventReason = v1.EventReasonClusterReady
+				eventAction = v1.EventActionBecameReady
+				message = "Cluster is ready"
+			}
+
+		case len(replicasByMode[ModeFollower]) > 0:
+			// The Raft leader is hosted on an external peer; local followers passing /ready confirm an active leader.
+			status = metav1.ConditionTrue
+			reason = v1.KeeperConditionReasonClusterReady
+			eventType = corev1.EventTypeNormal
+			eventReason = v1.EventReasonClusterReady
+			eventAction = v1.EventActionBecameReady
+			message = "Cluster is ready"
+
+		default:
+			status = metav1.ConditionFalse
+			reason = v1.KeeperConditionReasonNoLeader
+			message = "No ready leader or follower in the cluster"
 		}
 
 	default:
@@ -823,7 +890,12 @@ func (r *keeperReconciler) loadQuorumReplicas(ctx context.Context) (map[v1.Keepe
 			return nil, fmt.Errorf("parse replica ID %q: %w", member.ID, err)
 		}
 
-		replicas[v1.KeeperReplicaID(id)] = struct{}{}
+		replicaID := v1.KeeperReplicaID(id)
+		if r.Cluster.IsExternalPeer(replicaID) || member.Hostname != r.Cluster.HostnameByID(replicaID) {
+			continue
+		}
+
+		replicas[replicaID] = struct{}{}
 	}
 
 	return replicas, nil
@@ -833,9 +905,10 @@ func (r *keeperReconciler) checkHorizontalScalingAllowed(_ context.Context, _ ct
 	var leader v1.KeeperReplicaID = -1
 
 	activeReplicas := len(r.ReplicaState)
+	totalReplicas := r.totalEnsembleSize()
 
 	leaderMode := ModeLeader
-	if activeReplicas == 1 {
+	if totalReplicas == 1 {
 		leaderMode = ModeStandalone
 	}
 
@@ -881,7 +954,7 @@ func (r *keeperReconciler) checkHorizontalScalingAllowed(_ context.Context, _ ct
 			updatedReplicas++
 		}
 
-		if replica.Ready(len(r.ReplicaState)) {
+		if replica.Ready(totalReplicas) {
 			readyReplicas++
 		}
 
@@ -893,22 +966,22 @@ func (r *keeperReconciler) checkHorizontalScalingAllowed(_ context.Context, _ ct
 
 			leader = id
 			// Wait for deleted replicas to leave the quorum.
-			if replica.Status.Followers > activeReplicas-1 {
+			if replica.Status.Followers > totalReplicas-1 {
 				return scaleBlocked(v1.KeeperConditionReasonWaitingFollowers,
 					"Leader has more followers than expected: %d/%d. "+
-						"Obsolete replica has not left the quorum yet", replica.Status.Followers, activeReplicas-1,
+						"Obsolete replica has not left the quorum yet", replica.Status.Followers, totalReplicas-1,
 				)
-			} else if replica.Status.Followers < activeReplicas-1 {
+			} else if replica.Status.Followers < totalReplicas-1 {
 				return scaleBlocked(v1.KeeperConditionReasonWaitingFollowers,
 					"Leader has less followers than expected: %d/%d. "+
 						"Some replicas unavailable or not joined the quorum yet",
-					replica.Status.Followers, activeReplicas-1,
+					replica.Status.Followers, totalReplicas-1,
 				)
 			}
 		}
 	}
 
-	if leader == -1 {
+	if leader == -1 && len(r.Cluster.Spec.ExternalPeers) == 0 {
 		return scaleBlocked(v1.KeeperConditionReasonNoQuorum, "No leader in the cluster")
 	}
 

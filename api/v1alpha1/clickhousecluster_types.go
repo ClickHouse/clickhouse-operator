@@ -36,6 +36,7 @@ func (s *ClickHouseNetworkPolicySpec) Enabled() bool {
 
 // ClickHouseClusterSpec defines the desired state of ClickHouseCluster.
 // +kubebuilder:validation:XValidation:rule="has(self.keeperClusterRef) != has(self.externalKeeper)",message="exactly one of keeperClusterRef or externalKeeper must be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalReplicas) || self.externalReplicas.all(r, r.shard < (has(self.shardIDOffset) ? self.shardIDOffset : 0) || r.shard >= (has(self.shardIDOffset) ? self.shardIDOffset : 0) + (has(self.shards) ? self.shards : 1) || r.replica < (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) || r.replica >= (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) + (has(self.replicas) ? self.replicas : 3))",message="externalReplicas must not collide with locally managed shard and replica IDs"
 type ClickHouseClusterSpec struct {
 	// Number of replicas in the single shard.
 	// +optional
@@ -49,6 +50,33 @@ type ClickHouseClusterSpec struct {
 	// +kubebuilder:default:=1
 	// +kubebuilder:validation:Minimum=0
 	Shards *int32 `json:"shards"`
+
+	// ShardIDOffset is the starting shard index for locally managed shards.
+	// Set distinct offsets across Kubernetes clusters when distributing shards across multiple clusters.
+	// Defaults to 0. Cannot be changed after cluster creation.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
+	ShardIDOffset int32 `json:"shardIDOffset,omitempty"`
+
+	// ReplicaIDOffset is the starting replica index within each shard for locally managed replicas.
+	// Set distinct non-overlapping offsets across Kubernetes clusters sharing the same shards
+	// (for example 0, 10, 20 to leave room for independent scaling in each cluster).
+	// Defaults to 0. Cannot be changed after cluster creation.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
+	ReplicaIDOffset int32 `json:"replicaIDOffset,omitempty"`
+
+	// ExternalReplicas lists ClickHouse replicas of the same logical cluster managed outside this Kubernetes cluster
+	// (for example, by another clickhouse-operator instance in a different cluster or region).
+	// The operator includes them in remote_servers and preserves their Keeper metadata during cleanup
+	// without creating Kubernetes workloads for them.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:XValidation:rule="self.all(r, self.exists_one(m, m.shard == r.shard && m.replica == r.replica))",message="externalReplicas must not repeat the same shard and replica"
+	ExternalReplicas []ExternalClickHouseReplica `json:"externalReplicas,omitempty"`
 
 	// Reference to the KeeperCluster that is used for ClickHouse coordination.
 	// When namespace is omitted, the ClickHouseCluster namespace is used.
@@ -406,6 +434,51 @@ type ExternalKeeperNode struct {
 	Port int32 `json:"port,omitempty"`
 }
 
+// ExternalReplicaTLSPolicy controls how remote_servers connects to an external ClickHouse replica.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type ExternalReplicaTLSPolicy string
+
+const (
+	// ExternalReplicaTLSEnabled makes remote_servers connect to the external replica over TLS.
+	ExternalReplicaTLSEnabled ExternalReplicaTLSPolicy = "Enabled"
+	// ExternalReplicaTLSDisabled is the default policy: connections are made in plain text.
+	ExternalReplicaTLSDisabled ExternalReplicaTLSPolicy = "Disabled"
+)
+
+// ExternalClickHouseReplica addresses a single ClickHouse replica managed outside this Kubernetes cluster.
+type ExternalClickHouseReplica struct {
+	// Shard is the shard index this external replica belongs to.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
+	Shard int32 `json:"shard"`
+
+	// Replica is the replica index within the shard.
+	// Must not collide with any locally managed replica in the same shard.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
+	Replica int32 `json:"replica"`
+
+	// Host is the DNS name or IP address of the external ClickHouse replica reachable from this cluster.
+	// IPv6 addresses must be enclosed in square brackets.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Host string `json:"host"`
+
+	// Port is the native TCP port used for remote_servers communication.
+	// Defaults to 9001 (the operator internal management TCP port).
+	// +optional
+	// +kubebuilder:default:=9001
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port,omitempty"`
+
+	// TLS controls whether remote_servers connects to this external replica over TLS.
+	// Server certificates are verified against the system trust store and `spec.settings.tls.caBundle`.
+	// +optional
+	// +kubebuilder:default:=Disabled
+	TLS ExternalReplicaTLSPolicy `json:"tls,omitempty"`
+}
+
 // ClickHouseCluster is the Schema for the `clickhouseclusters` API.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
@@ -540,11 +613,33 @@ func (v *ClickHouseCluster) Replicas() int32 {
 	return *v.Spec.Replicas
 }
 
-// ReplicaIDs returns sequence of ClickHouseReplicaID for every replica in the ClickHouseCluster.
+// ShardIDs returns sequence of locally managed shard IDs in the ClickHouseCluster.
+func (v *ClickHouseCluster) ShardIDs() iter.Seq[int32] {
+	return func(yield func(int32) bool) {
+		for i := range v.Shards() {
+			if !yield(v.Spec.ShardIDOffset + i) {
+				return
+			}
+		}
+	}
+}
+
+// ReplicaIndexes returns sequence of locally managed replica indexes within each shard.
+func (v *ClickHouseCluster) ReplicaIndexes() iter.Seq[int32] {
+	return func(yield func(int32) bool) {
+		for i := range v.Replicas() {
+			if !yield(v.Spec.ReplicaIDOffset + i) {
+				return
+			}
+		}
+	}
+}
+
+// ReplicaIDs returns sequence of ClickHouseReplicaID for every locally managed replica in the ClickHouseCluster.
 func (v *ClickHouseCluster) ReplicaIDs() iter.Seq[ClickHouseReplicaID] {
 	return func(yield func(ClickHouseReplicaID) bool) {
-		for shard := range v.Shards() {
-			for index := range v.Replicas() {
+		for shard := range v.ShardIDs() {
+			for index := range v.ReplicaIndexes() {
 				if !yield(ClickHouseReplicaID{ShardID: shard, Index: index}) {
 					return
 				}
@@ -553,9 +648,25 @@ func (v *ClickHouseCluster) ReplicaIDs() iter.Seq[ClickHouseReplicaID] {
 	}
 }
 
-// ReplicaObsolete reports whether the replica is outside the desired shard and replica counts and is due for removal.
+// ShardObsolete reports whether the shard ID is outside the desired local shard range.
+func (v *ClickHouseCluster) ShardObsolete(shardID int32) bool {
+	return shardID < v.Spec.ShardIDOffset || shardID >= v.Spec.ShardIDOffset+v.Shards()
+}
+
+// ReplicaObsolete reports whether the replica is outside the desired local shard and replica ranges and is due for removal.
 func (v *ClickHouseCluster) ReplicaObsolete(id ClickHouseReplicaID) bool {
-	return id.ShardID >= v.Shards() || id.Index >= v.Replicas()
+	return v.ShardObsolete(id.ShardID) || id.Index < v.Spec.ReplicaIDOffset || id.Index >= v.Spec.ReplicaIDOffset+v.Replicas()
+}
+
+// IsExternalReplica reports whether the replica ID matches a configured external replica.
+func (v *ClickHouseCluster) IsExternalReplica(id ClickHouseReplicaID) bool {
+	for _, ext := range v.Spec.ExternalReplicas {
+		if ext.Shard == id.ShardID && ext.Replica == id.Index {
+			return true
+		}
+	}
+
+	return false
 }
 
 // HeadlessServiceName returns name of the headless service for the ClickHouseCluster.

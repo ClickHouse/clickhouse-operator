@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -252,10 +253,7 @@ func (cc *ClusterController) observeDigest(ctx context.Context, cluster *v1.Keep
 		}
 	}
 
-	ids := make([]v1.KeeperReplicaID, 0, cluster.Replicas())
-	for i := range cluster.Replicas() {
-		ids = append(ids, v1.KeeperReplicaID(i))
-	}
+	ids := slices.Collect(cluster.ReplicaIDs())
 
 	states := controllerutil.ExecuteParallel(ctx, ids, func(ctx context.Context, id v1.KeeperReplicaID) (string, error) {
 		if podIPs[id] == "" {

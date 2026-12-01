@@ -1039,6 +1039,68 @@ spec:
                 required:
                 - nodes
                 type: object
+              externalReplicas:
+                description: |-
+                  ExternalReplicas lists ClickHouse replicas of the same logical cluster managed outside this Kubernetes cluster
+                  (for example, by another clickhouse-operator instance in a different cluster or region).
+                  The operator includes them in remote_servers and preserves their Keeper metadata during cleanup
+                  without creating Kubernetes workloads for them.
+                items:
+                  description: ExternalClickHouseReplica addresses a single ClickHouse
+                    replica managed outside this Kubernetes cluster.
+                  properties:
+                    host:
+                      description: |-
+                        Host is the DNS name or IP address of the external ClickHouse replica reachable from this cluster.
+                        IPv6 addresses must be enclosed in square brackets.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    port:
+                      default: 9001
+                      description: |-
+                        Port is the native TCP port used for remote_servers communication.
+                        Defaults to 9001 (the operator internal management TCP port).
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
+                    replica:
+                      description: |-
+                        Replica is the replica index within the shard.
+                        Must not collide with any locally managed replica in the same shard.
+                      format: int32
+                      maximum: 10000
+                      minimum: 0
+                      type: integer
+                    shard:
+                      description: Shard is the shard index this external replica
+                        belongs to.
+                      format: int32
+                      maximum: 10000
+                      minimum: 0
+                      type: integer
+                    tls:
+                      default: Disabled
+                      description: |-
+                        TLS controls whether remote_servers connects to this external replica over TLS.
+                        Server certificates are verified against the system trust store and `spec.settings.tls.caBundle`.
+                      enum:
+                      - Enabled
+                      - Disabled
+                      type: string
+                  required:
+                  - host
+                  - replica
+                  - shard
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
+                x-kubernetes-validations:
+                - message: externalReplicas must not repeat the same shard and replica
+                  rule: self.all(r, self.exists_one(m, m.shard == r.shard && m.replica
+                    == r.replica))
               externalSecret:
                 description: |-
                   ExternalSecret is an optional reference to an externally-managed Secret containing cluster secrets.
@@ -3488,6 +3550,16 @@ spec:
                 x-kubernetes-validations:
                 - message: topologyMinDomains requires topologyZoneKey
                   rule: '!has(self.topologyMinDomains) || has(self.topologyZoneKey)'
+              replicaIDOffset:
+                description: |-
+                  ReplicaIDOffset is the starting replica index within each shard for locally managed replicas.
+                  Set distinct non-overlapping offsets across Kubernetes clusters sharing the same shards
+                  (for example 0, 10, 20 to leave room for independent scaling in each cluster).
+                  Defaults to 0. Cannot be changed after cluster creation.
+                format: int32
+                maximum: 10000
+                minimum: 0
+                type: integer
               replicas:
                 default: 3
                 description: Number of replicas in the single shard.
@@ -3685,6 +3757,15 @@ spec:
                 x-kubernetes-validations:
                 - message: encryption cannot be disabled after it has been enabled
                   rule: '!has(oldSelf.encryption) || has(self.encryption)'
+              shardIDOffset:
+                description: |-
+                  ShardIDOffset is the starting shard index for locally managed shards.
+                  Set distinct offsets across Kubernetes clusters when distributing shards across multiple clusters.
+                  Defaults to 0. Cannot be changed after cluster creation.
+                format: int32
+                maximum: 10000
+                minimum: 0
+                type: integer
               shards:
                 default: 1
                 description: Number of shards in the cluster.
@@ -3999,6 +4080,14 @@ spec:
             x-kubernetes-validations:
             - message: exactly one of keeperClusterRef or externalKeeper must be set
               rule: has(self.keeperClusterRef) != has(self.externalKeeper)
+            - message: externalReplicas must not collide with locally managed shard
+                and replica IDs
+              rule: '!has(self.externalReplicas) || self.externalReplicas.all(r, r.shard
+                < (has(self.shardIDOffset) ? self.shardIDOffset : 0) || r.shard >=
+                (has(self.shardIDOffset) ? self.shardIDOffset : 0) + (has(self.shards)
+                ? self.shards : 1) || r.replica < (has(self.replicaIDOffset) ? self.replicaIDOffset
+                : 0) || r.replica >= (has(self.replicaIDOffset) ? self.replicaIDOffset
+                : 0) + (has(self.replicas) ? self.replicas : 3))'
           status:
             description: ClickHouseClusterStatus defines the observed state of ClickHouseCluster.
             properties:

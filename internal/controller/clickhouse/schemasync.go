@@ -180,7 +180,7 @@ func (r *clickhouseReconciler) reconcilePreScaleDownSync(ctx context.Context, lo
 		}
 
 		switch {
-		case id.ShardID >= r.Cluster.Shards():
+		case r.Cluster.ShardObsolete(id.ShardID):
 			// Whole shard removal drops the shard data by design, no surviving replicas to sync.
 		case shardHasReachableReplica[id.ShardID]:
 			shardsToSyncSet[id.ShardID] = struct{}{}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -88,6 +89,14 @@ func (w *ClickHouseClusterWebhook) ValidateUpdate(_ context.Context, oldCluster,
 		newCluster.Spec.AdditionalVolumeClaimTemplates,
 	); err != nil {
 		errs = append(errs, err)
+	}
+
+	if oldCluster.Spec.ShardIDOffset != newCluster.Spec.ShardIDOffset {
+		errs = append(errs, errors.New("spec.shardIDOffset is immutable"))
+	}
+
+	if oldCluster.Spec.ReplicaIDOffset != newCluster.Spec.ReplicaIDOffset {
+		errs = append(errs, errors.New("spec.replicaIDOffset is immutable"))
 	}
 
 	return warns, errors.Join(errs...)
@@ -200,6 +209,70 @@ func (w *ClickHouseClusterWebhook) validateImpl(obj *chv1.ClickHouseCluster) (ad
 				"spec.additionalPorts[%d].name: %q is reserved by the operator",
 				i, p.Name,
 			))
+		}
+	}
+
+	extWarns, extErrs := validateClickHouseExternalReplicas(obj)
+	warns = append(warns, extWarns...)
+	errs = append(errs, extErrs...)
+
+	return warns, errs
+}
+
+func validateClickHouseExternalReplicas(obj *chv1.ClickHouseCluster) (admission.Warnings, []error) {
+	var (
+		warns admission.Warnings
+		errs  []error
+	)
+
+	if len(obj.Spec.ExternalReplicas) == 0 {
+		return warns, errs
+	}
+
+	if obj.Spec.ExternalSecret == nil {
+		warns = append(warns, ".spec.externalReplicas is set without .spec.externalSecret; "+
+			"ensure cluster secrets (interserver-password, cluster-secret, keeper-identity, named-collections-key) match across all Kubernetes clusters")
+	}
+
+	type hostPort struct {
+		host string
+		port int32
+	}
+
+	seenIDs := make(map[chv1.ClickHouseReplicaID]int, len(obj.Spec.ExternalReplicas))
+	seenEndpoints := make(map[hostPort]int, len(obj.Spec.ExternalReplicas))
+
+	for i, ext := range obj.Spec.ExternalReplicas {
+		id := chv1.ClickHouseReplicaID{ShardID: ext.Shard, Index: ext.Replica}
+		if prev, ok := seenIDs[id]; ok {
+			errs = append(errs, fmt.Errorf(
+				"spec.externalReplicas[%d]: shard %d replica %d duplicates spec.externalReplicas[%d]",
+				i, ext.Shard, ext.Replica, prev,
+			))
+		} else {
+			seenIDs[id] = i
+		}
+
+		if !obj.ReplicaObsolete(id) {
+			errs = append(errs, fmt.Errorf(
+				"spec.externalReplicas[%d]: shard %d replica %d collides with locally managed replicas",
+				i, ext.Shard, ext.Replica,
+			))
+		}
+
+		port := ext.Port
+		if port == 0 {
+			port = internal.ClickHousePortManagement
+		}
+
+		ep := hostPort{host: strings.ToLower(ext.Host), port: port}
+		if prev, ok := seenEndpoints[ep]; ok {
+			errs = append(errs, fmt.Errorf(
+				"spec.externalReplicas[%d]: %s:%d duplicates spec.externalReplicas[%d]",
+				i, ext.Host, port, prev,
+			))
+		} else {
+			seenEndpoints[ep] = i
 		}
 	}
 

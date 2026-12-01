@@ -252,7 +252,7 @@ func (r *clickhouseReconciler) reconcilePodDisruptionBudget(ctx context.Context,
 	pdbEnabled := r.Cluster.Spec.PodDisruptionBudget.Enabled()
 
 	if pdbEnabled {
-		for shard := range r.Cluster.Shards() {
+		for shard := range r.Cluster.ShardIDs() {
 			pdb := templatePodDisruptionBudget(r.Cluster, shard)
 			if _, err := r.ReconcilePodDisruptionBudget(ctx, log, pdb, v1.EventActionReconciling); err != nil {
 				return chctrl.StepResult{}, fmt.Errorf("reconcile PodDisruptionBudget resource for shard %d: %w", shard, err)
@@ -274,7 +274,7 @@ func (r *clickhouseReconciler) reconcilePodDisruptionBudget(ctx context.Context,
 				continue
 			}
 
-			if !pdbEnabled || shardID >= int(r.Cluster.Shards()) {
+			if !pdbEnabled || r.Cluster.ShardObsolete(int32(shardID)) { //nolint:gosec // Shard IDs are bounded by CRD validation.
 				log.Info("removing PodDisruptionBudget", "poddisruptionbudget", pdb.Name)
 
 				if err := r.Delete(ctx, &pdb, v1.EventActionReconciling); err != nil {
@@ -688,22 +688,19 @@ func (r *clickhouseReconciler) reconcileClusterRevisions(ctx context.Context, lo
 	}
 
 	var notUpdated, reloadErr, notReloaded []string
-	for shard := range r.Cluster.Shards() {
-		for index := range r.Cluster.Replicas() {
-			id := v1.ClickHouseReplicaID{ShardID: shard, Index: index}
-			replica := r.ReplicaState[id]
+	for id := range r.Cluster.ReplicaIDs() {
+		replica := r.ReplicaState[id]
 
-			if replica.HasDiff(r.revs) || !replica.StatefulSetUpdated() {
-				notUpdated = append(notUpdated, id.String())
-			}
+		if replica.HasDiff(r.revs) || !replica.StatefulSetUpdated() {
+			notUpdated = append(notUpdated, id.String())
+		}
 
-			if replica.ReloadError != nil {
-				reloadErr = append(reloadErr, id.String())
-			}
+		if replica.ReloadError != nil {
+			reloadErr = append(reloadErr, id.String())
+		}
 
-			if !replica.Reloaded(r.revs.ReloadConfigRevision) {
-				notReloaded = append(notReloaded, id.String())
-			}
+		if !replica.Reloaded(r.revs.ReloadConfigRevision) {
+			notReloaded = append(notReloaded, id.String())
 		}
 	}
 
@@ -947,9 +944,9 @@ func (r *clickhouseReconciler) evaluateReplicaConditions() {
 		notReadyShards []int32
 	)
 
-	for shard := range r.Cluster.Shards() {
+	for shard := range r.Cluster.ShardIDs() {
 		hasReady := false
-		for index := range r.Cluster.Replicas() {
+		for index := range r.Cluster.ReplicaIndexes() {
 			id := v1.ClickHouseReplicaID{ShardID: shard, Index: index}
 			replica := r.ReplicaState[id]
 

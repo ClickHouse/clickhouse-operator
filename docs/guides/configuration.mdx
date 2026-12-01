@@ -1203,6 +1203,146 @@ spec:
         name: default-password
 ```
 
+## Multi-cluster and multi-region deployments {#multi-cluster}
+
+You can span a single logical `KeeperCluster` Raft ensemble and `ClickHouseCluster` across multiple
+Kubernetes clusters or regions, with an operator instance running in each cluster. Each operator
+manages only its local Kubernetes resources while configuring Keeper and ClickHouse to communicate
+with remote peers.
+
+### Prerequisites {#multi-cluster-prerequisites}
+
+- **Cross-cluster connectivity and DNS**: Pods in each Kubernetes cluster must be able to reach the
+  headless Service DNS names (or custom hostnames/IPs) of remote Keeper and ClickHouse pods (for
+  example via Cilium ClusterMesh, Submariner, or CoreDNS forwarding over a mesh/VPN).
+- **Per-cluster `clusterDomain`**: Set `spec.clusterDomain` on each cluster's CR to the DNS suffix
+  remote clusters use to reach its local pods (for example `k8s-cluster.dc1` and `k8s-cluster.dc2`).
+- **Shared ClickHouse credentials**: Use [`spec.externalSecret`](#external-secret) with identical
+  `interserver-password`, `cluster-secret`, `keeper-identity`, and `named-collections-key` values in
+  every Kubernetes cluster so cross-cluster replication and `remote_servers` authentication succeed.
+
+### Multi-cluster KeeperCluster {#multi-cluster-keeper}
+
+Use `spec.replicaIDOffset` and `spec.externalPeers` to assign each Kubernetes cluster a distinct
+range of Raft server IDs and list the Raft peers hosted in other clusters. Leave room between offsets
+(for example `0`, `10`, `20`) if you plan to scale individual clusters independently.
+
+When `externalPeers` is configured, `spec.replicas` may be even (for example `2` local replicas plus
+`3` external peers for a 5-node Raft ensemble), as long as the total ensemble size does not exceed
+`15`. An odd total ensemble size is recommended for Raft fault tolerance.
+
+```yaml
+# Cluster DC1 (local Raft server IDs 0, 1)
+apiVersion: clickhouse.com/v1alpha1
+kind: KeeperCluster
+metadata:
+  name: my-keeper
+spec:
+  replicas: 2
+  replicaIDOffset: 0
+  clusterDomain: k8s-cluster.dc1
+  externalPeers:
+    - id: 10
+      host: my-keeper-keeper-10-0.my-keeper-keeper-headless.default.svc.k8s-cluster.dc2
+      port: 9234
+    - id: 11
+      host: my-keeper-keeper-11-0.my-keeper-keeper-headless.default.svc.k8s-cluster.dc2
+      port: 9234
+    - id: 20
+      host: my-keeper-keeper-20-0.my-keeper-keeper-headless.default.svc.k8s-cluster.dc3
+      port: 9234
+```
+
+```yaml
+# Cluster DC2 (local Raft server IDs 10, 11)
+apiVersion: clickhouse.com/v1alpha1
+kind: KeeperCluster
+metadata:
+  name: my-keeper
+spec:
+  replicas: 2
+  replicaIDOffset: 10
+  clusterDomain: k8s-cluster.dc2
+  externalPeers:
+    - id: 0
+      host: my-keeper-keeper-0-0.my-keeper-keeper-headless.default.svc.k8s-cluster.dc1
+    - id: 1
+      host: my-keeper-keeper-1-0.my-keeper-keeper-headless.default.svc.k8s-cluster.dc1
+    - id: 20
+      host: my-keeper-keeper-20-0.my-keeper-keeper-headless.default.svc.k8s-cluster.dc3
+```
+
+When a `ClickHouseCluster` references a multi-cluster `KeeperCluster` via `keeperClusterRef`, the
+operator writes both the local Keeper replicas and `externalPeers` into ClickHouse's `<zookeeper>`
+configuration (using `clientPort`, defaulting to `2181` or `2281` when TLS is enabled).
+
+### Multi-cluster ClickHouseCluster {#multi-cluster-clickhouse}
+
+Use `spec.shardIDOffset`, `spec.replicaIDOffset`, and `spec.externalReplicas` to distribute shards
+or replicas of a single ClickHouse cluster across Kubernetes clusters:
+
+- Set `replicaIDOffset` to place replicas of the same shard in different clusters (active-active HA
+  and datacenter failover).
+- Set `shardIDOffset` to place different shards in different clusters.
+- List every remote replica in `externalReplicas` with its `(shard, replica)` coordinates and
+  reachable `host` (typically the remote replica's internal headless Service
+  `<name>-clickhouse-internal-<shard>-<replica>.<namespace>.svc.<clusterDomain>` on port `9001`).
+
+The operator merges local and external replicas into `remote_servers.default`, preserves external
+replicas' metadata during Keeper cleanup, and discovers existing `Replicated` databases from remote
+peers when new replicas join.
+
+```yaml
+# Cluster DC1 (shard 0, local replica 0)
+apiVersion: clickhouse.com/v1alpha1
+kind: ClickHouseCluster
+metadata:
+  name: my-clickhouse
+spec:
+  shards: 1
+  replicas: 1
+  replicaIDOffset: 0
+  clusterDomain: k8s-cluster.dc1
+  keeperClusterRef:
+    name: my-keeper
+  externalSecret:
+    name: my-clickhouse-shared-secret
+  externalReplicas:
+    - shard: 0
+      replica: 10
+      host: my-clickhouse-clickhouse-internal-0-10.default.svc.k8s-cluster.dc2
+      port: 9001
+```
+
+```yaml
+# Cluster DC2 (shard 0, local replica 10)
+apiVersion: clickhouse.com/v1alpha1
+kind: ClickHouseCluster
+metadata:
+  name: my-clickhouse
+spec:
+  shards: 1
+  replicas: 1
+  replicaIDOffset: 10
+  clusterDomain: k8s-cluster.dc2
+  keeperClusterRef:
+    name: my-keeper
+  externalSecret:
+    name: my-clickhouse-shared-secret
+  externalReplicas:
+    - shard: 0
+      replica: 0
+      host: my-clickhouse-clickhouse-internal-0-0.default.svc.k8s-cluster.dc1
+      port: 9001
+```
+
+<Note>
+`replicaIDOffset` (on both CRDs) and `shardIDOffset` (on `ClickHouseCluster`) are immutable after
+cluster creation. If `networkPolicy.policy` is `Enabled`, add user-defined `NetworkPolicy` rules
+allowing cross-cluster traffic on Keeper Raft (`9234`), Keeper client (`2181`/`2281`), and ClickHouse
+interserver (`9009`) and management (`9001`) ports.
+</Note>
+
 ## Periodic resync {#periodic-resync}
 
 Besides reacting to Kubernetes events, the operator re-reconciles every cluster on a fixed interval. This keeps status conditions fresh for state that no watch can observe — ClickHouse replica health, Keeper quorum — and retries remediation such as stuck-pod cleanup.

@@ -2,11 +2,15 @@ package clickhouse
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/google/uuid"
@@ -23,6 +27,18 @@ WHERE
 	engine NOT IN ('Atomic', 'Lazy', 'SQLite', 'Ordinary', 'Memory')
 SETTINGS
 	format_display_secrets_in_show_and_select=1`
+	listClusterDatabasesQuery = `SELECT
+	name,
+	any(engine_full) AS engine_full,
+	any(uuid) AS uuid,
+	any(engine = 'Replicated')::Bool AS is_replicated
+FROM clusterAllReplicas(default, system.databases)
+WHERE
+	engine NOT IN ('Atomic', 'Lazy', 'SQLite', 'Ordinary', 'Memory')
+GROUP BY name
+SETTINGS
+	format_display_secrets_in_show_and_select=1,
+	skip_unavailable_shards=1`
 	// system.clusters also lists static clusters from remote_servers and Replicated databases with
 	// names the operator did not choose; their shard and replica names are empty or non-numeric.
 	// toInt32OrNull keeps the cast from throwing on those rows, and the NULL filter drops them, so
@@ -39,7 +55,7 @@ FROM (
 		toInt32OrNull(database_replica_name) AS replica_id,
 		is_active
 	FROM clusterAllReplicas(default, system.clusters)
-	WHERE shard_id IS NOT NULL AND replica_id IS NOT NULL AND (shard_id >= ? OR replica_id >= ?)
+	WHERE shard_id IS NOT NULL AND replica_id IS NOT NULL
 )
 GROUP BY database, shard_id, replica_id
 SETTINGS skip_unavailable_shards=1`
@@ -228,6 +244,19 @@ func (cmd *commander) SyncDatabases(
 		maps.Copy(databases, replicaDatabases[id].Result)
 	}
 
+	if len(cmd.cluster.Spec.ExternalReplicas) > 0 {
+		clusterDBs, err := cmd.ClusterDatabases(ctx)
+		if err != nil {
+			log.Warn("failed to discover databases from remote cluster replicas", "error", err)
+		} else {
+			for name, desc := range clusterDBs {
+				if _, exists := databases[name]; !exists {
+					databases[name] = desc
+				}
+			}
+		}
+	}
+
 	results := controllerutil.ExecuteParallel(ctx, targets, func(ctx context.Context, id v1.ClickHouseReplicaID) (struct{}, error) {
 		if err := replicaDatabases[id].Err; err != nil {
 			return struct{}{}, err
@@ -285,6 +314,39 @@ func (cmd *commander) Databases(ctx context.Context, id v1.ClickHouseReplicaID) 
 
 	if err = rows.Err(); err != nil {
 		return nil, fmt.Errorf("failed to fetch all database rows on replica %s: %w", id, err)
+	}
+
+	return databases, nil
+}
+
+// ClusterDatabases discovers Replicated and integration databases across all reachable replicas in remote_servers.default.
+func (cmd *commander) ClusterDatabases(ctx context.Context) (map[string]databaseDescriptor, error) {
+	id, conn, err := cmd.getAnyConn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get connection for cluster databases query: %w", err)
+	}
+
+	rows, err := conn.Query(ctx, listClusterDatabasesQuery)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query cluster databases via replica %s: %w", id, err)
+	}
+
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	databases := map[string]databaseDescriptor{}
+	for rows.Next() {
+		var db databaseDescriptor
+		if err := rows.ScanStruct(&db); err != nil {
+			return nil, fmt.Errorf("failed to scan cluster database row via replica %s: %w", id, err)
+		}
+
+		databases[db.Name] = db
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to fetch all cluster database rows via replica %s: %w", id, err)
 	}
 
 	return databases, nil
@@ -372,10 +434,10 @@ func (cmd *commander) EnsureReplicaDefaultDatabaseEngine(ctx context.Context, lo
 
 func (cmd *commander) SyncShard(ctx context.Context, log controllerutil.Logger, shardID int32, opts ...controllerutil.ParallelOption) error {
 	replicasToSync := make([]v1.ClickHouseReplicaID, 0, cmd.cluster.Replicas())
-	for id := range cmd.cluster.Replicas() {
+	for index := range cmd.cluster.ReplicaIndexes() {
 		replicasToSync = append(replicasToSync, v1.ClickHouseReplicaID{
 			ShardID: shardID,
-			Index:   id,
+			Index:   index,
 		})
 	}
 
@@ -480,7 +542,7 @@ func (cmd *commander) CleanupDatabaseReplicas(
 
 	log = log.With("replica_id", id)
 
-	rows, err := conn.Query(ctx, listStaleDatabaseReplicasQuery, cmd.cluster.Shards(), cmd.cluster.Replicas())
+	rows, err := conn.Query(ctx, listStaleDatabaseReplicasQuery)
 	if err != nil {
 		return fmt.Errorf("query stale database replicas %v: %w", id, err)
 	}
@@ -499,12 +561,21 @@ func (cmd *commander) CleanupDatabaseReplicas(
 			isActive bool
 		)
 
-		total++
-
 		if err = rows.Scan(&database, &toDrop.ShardID, &toDrop.Index, &isActive); err != nil {
+			total++
+
 			log.Warn("failed to scan stale database replica", "error", err)
 			continue
 		}
+
+		if !cmd.cluster.ReplicaObsolete(toDrop) ||
+			cmd.cluster.IsExternalReplica(toDrop) ||
+			toDrop.ShardID < cmd.cluster.Spec.ShardIDOffset ||
+			toDrop.Index < cmd.cluster.Spec.ReplicaIDOffset {
+			continue
+		}
+
+		total++
 
 		if _, ok := running[toDrop]; ok {
 			log.Debug("skipping stale database replica cleanup that is still running", "database", database, "replica_id", toDrop)
@@ -581,30 +652,37 @@ func (cmd *commander) createDatabase(
 	return nil
 }
 
+type peerConn struct {
+	id      v1.ClickHouseReplicaID
+	conn    clickhouse.Conn
+	cleanup func()
+}
+
 // dropStaleReplicaMetadata removes the replica's metadata for the database from Keeper: the database
 // replica entry and the per-table replica entries. It runs on a peer of the same shard because
 // SYSTEM DROP REPLICA resolves table paths from the tables local to the executing host; both
 // statements refuse to drop an active replica.
 func (cmd *commander) dropStaleReplicaMetadata(ctx context.Context, id v1.ClickHouseReplicaID, database string) error {
-	peer, conn, err := cmd.shardPeerConn(ctx, id)
+	peer, err := cmd.shardPeerConn(ctx, id)
 	if err != nil {
 		return err
 	}
+	defer peer.cleanup()
 
 	// Neither statement accepts query parameters for these positions.
 	for _, query := range []string{
 		fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%d|%d' FROM DATABASE `%s`", id.ShardID, id.Index, database),
 		fmt.Sprintf("SYSTEM DROP REPLICA '%d' FROM DATABASE `%s`", id.Index, database),
 	} {
-		if err := conn.Exec(ctx, query); err != nil {
-			return fmt.Errorf("on peer %s: %w", peer, err)
+		if err := peer.conn.Exec(ctx, query); err != nil {
+			return fmt.Errorf("on peer %s: %w", peer.id, err)
 		}
 	}
 
 	return nil
 }
 
-func (cmd *commander) shardPeerConn(ctx context.Context, exclude v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, clickhouse.Conn, error) {
+func (cmd *commander) shardPeerConn(ctx context.Context, exclude v1.ClickHouseReplicaID) (peerConn, error) {
 	for id := range cmd.cluster.ReplicaIDs() {
 		if id.ShardID != exclude.ShardID || id.Index == exclude.Index {
 			continue
@@ -615,10 +693,50 @@ func (cmd *commander) shardPeerConn(ctx context.Context, exclude v1.ClickHouseRe
 			continue
 		}
 
-		return id, conn, nil
+		return peerConn{id: id, conn: conn, cleanup: func() {}}, nil
 	}
 
-	return v1.ClickHouseReplicaID{}, nil, fmt.Errorf("no reachable peer in shard %d for replica %s", exclude.ShardID, exclude)
+	for _, ext := range cmd.cluster.Spec.ExternalReplicas {
+		if ext.Shard != exclude.ShardID {
+			continue
+		}
+
+		port := ext.Port
+		if port == 0 {
+			port = PortManagement
+		}
+
+		opts := &clickhouse.Options{
+			Addr:        []string{net.JoinHostPort(strings.Trim(ext.Host, "[]"), strconv.Itoa(int(port)))},
+			Auth:        cmd.auth,
+			DialContext: cmd.dialer,
+			DialTimeout: dialTimeout,
+		}
+		if ext.TLS == v1.ExternalReplicaTLSEnabled {
+			opts.TLS = &tls.Config{
+				//nolint:gosec // User managed certificate may be issued for external or custom hostnames.
+				InsecureSkipVerify: true,
+			}
+		}
+
+		conn, err := clickhouse.Open(opts)
+		if err != nil {
+			continue
+		}
+
+		if conn.Ping(ctx) != nil {
+			_ = conn.Close()
+			continue
+		}
+
+		return peerConn{
+			id:      v1.ClickHouseReplicaID{ShardID: ext.Shard, Index: ext.Replica},
+			conn:    conn,
+			cleanup: func() { _ = conn.Close() },
+		}, nil
+	}
+
+	return peerConn{}, fmt.Errorf("no reachable peer in shard %d for replica %s", exclude.ShardID, exclude)
 }
 
 func (cmd *commander) getConn(id v1.ClickHouseReplicaID) (clickhouse.Conn, error) {

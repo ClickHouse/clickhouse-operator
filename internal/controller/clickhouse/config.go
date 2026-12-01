@@ -1,10 +1,12 @@
 package clickhouse
 
 import (
+	"cmp"
 	_ "embed"
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -267,10 +269,19 @@ type clusterConfigParams struct {
 	KeeperIdentityEnv string
 
 	ClusterSecretEnv string
-	ManagementPort   uint16
-	ClusterHosts     [][]string
+	ClusterShards    []clusterShard
 
 	NamedCollections []namedCollection
+}
+
+type clusterShard struct {
+	Replicas []clusterReplica
+}
+
+type clusterReplica struct {
+	Host   string
+	Port   int32
+	Secure bool
 }
 
 type macro struct {
@@ -310,37 +321,104 @@ func (r *clickhouseReconciler) keeperNodes() []keeperNode {
 		return nodes
 	}
 
-	nodes := make([]keeperNode, 0, r.keeper.Replicas())
+	nodes := make([]keeperNode, 0, int(r.keeper.Replicas())+len(r.keeper.Spec.ExternalPeers))
+	secure := r.keeper.Spec.Settings.TLS.Enabled
+
+	defaultPort := int32(keeper.PortNative)
+	if secure {
+		defaultPort = keeper.PortNativeSecure
+	}
+
 	for _, host := range r.keeper.Hostnames() {
-		if r.keeper.Spec.Settings.TLS.Enabled {
-			nodes = append(nodes, keeperNode{
-				Host:   host,
-				Port:   keeper.PortNativeSecure,
-				Secure: true,
-			})
-		} else {
-			nodes = append(nodes, keeperNode{
-				Host: host,
-				Port: keeper.PortNative,
-			})
+		nodes = append(nodes, keeperNode{
+			Host:   host,
+			Port:   defaultPort,
+			Secure: secure,
+		})
+	}
+
+	externalPeers := slices.Clone(r.keeper.Spec.ExternalPeers)
+	slices.SortFunc(externalPeers, func(a, b v1.ExternalKeeperPeer) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	for _, peer := range externalPeers {
+		port := defaultPort
+		if peer.ClientPort > 0 {
+			port = peer.ClientPort
 		}
+
+		nodes = append(nodes, keeperNode{
+			Host:   peer.Host,
+			Port:   port,
+			Secure: secure,
+		})
 	}
 
 	return nodes
 }
 
-func clusterConfigGenerator(tmpl *template.Template, r *clickhouseReconciler, id v1.ClickHouseReplicaID) (string, error) {
-	keeperNodes := r.keeperNodes()
+func (r *clickhouseReconciler) clusterShards() []clusterShard {
+	type indexedReplica struct {
+		index   int32
+		replica clusterReplica
+	}
 
-	clusterHosts := make([][]string, r.Cluster.Shards())
-	for shard := range r.Cluster.Shards() {
-		hosts := make([]string, r.Cluster.Replicas())
-		for replica := range r.Cluster.Replicas() {
-			hosts[replica] = r.Cluster.InternalHostnameByID(v1.ClickHouseReplicaID{ShardID: shard, Index: replica})
+	byShard := map[int32][]indexedReplica{}
+
+	for id := range r.Cluster.ReplicaIDs() {
+		byShard[id.ShardID] = append(byShard[id.ShardID], indexedReplica{
+			index: id.Index,
+			replica: clusterReplica{
+				Host: r.Cluster.InternalHostnameByID(id),
+				Port: PortManagement,
+			},
+		})
+	}
+
+	for _, ext := range r.Cluster.Spec.ExternalReplicas {
+		port := ext.Port
+		if port == 0 {
+			port = PortManagement
 		}
 
-		clusterHosts[shard] = hosts
+		byShard[ext.Shard] = append(byShard[ext.Shard], indexedReplica{
+			index: ext.Replica,
+			replica: clusterReplica{
+				Host:   ext.Host,
+				Port:   port,
+				Secure: ext.TLS == v1.ExternalReplicaTLSEnabled,
+			},
+		})
 	}
+
+	shardIDs := make([]int32, 0, len(byShard))
+	for shardID := range byShard {
+		shardIDs = append(shardIDs, shardID)
+	}
+
+	slices.Sort(shardIDs)
+
+	shards := make([]clusterShard, 0, len(shardIDs))
+	for _, shardID := range shardIDs {
+		entries := byShard[shardID]
+		slices.SortFunc(entries, func(a, b indexedReplica) int {
+			return cmp.Compare(a.index, b.index)
+		})
+
+		replicas := make([]clusterReplica, 0, len(entries))
+		for _, entry := range entries {
+			replicas = append(replicas, entry.replica)
+		}
+
+		shards = append(shards, clusterShard{Replicas: replicas})
+	}
+
+	return shards
+}
+
+func clusterConfigGenerator(tmpl *template.Template, r *clickhouseReconciler, id v1.ClickHouseReplicaID) (string, error) {
+	keeperNodes := r.keeperNodes()
 
 	params := clusterConfigParams{
 		Macros: []macro{
@@ -353,8 +431,7 @@ func clusterConfigGenerator(tmpl *template.Template, r *clickhouseReconciler, id
 		KeeperIdentityEnv: EnvKeeperIdentity,
 
 		ClusterSecretEnv: EnvClusterSecret,
-		ManagementPort:   PortManagement,
-		ClusterHosts:     clusterHosts,
+		ClusterShards:    r.clusterShards(),
 
 		NamedCollections: []namedCollection{{
 			Name: OperatorNamedCollectionName,

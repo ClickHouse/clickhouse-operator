@@ -502,13 +502,21 @@ var _ = Describe("commander", Ordered, Label("integration"), func() {
 			Expect(cmd.CleanupDatabaseReplicas(ctx, cmd.log, map[v1.ClickHouseReplicaID]struct{}{})).To(Succeed())
 		})
 
+		It("should discover replicated databases across clusterAllReplicas", func(ctx context.Context) {
+			dbs, err := cmd.ClusterDatabases(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dbs).To(HaveKey("default"))
+			Expect(dbs).To(HaveKey("testdb"))
+			Expect(dbs["testdb"].IsReplicated).To(BeTrue())
+		})
+
 		It("should do nothing if still active", func(ctx context.Context) {
 			*cmd.cluster.Spec.Replicas = testReplicas - 1
 			err := cmd.CleanupDatabaseReplicas(ctx, cmd.log, map[v1.ClickHouseReplicaID]struct{}{})
 			Expect(err.Error()).To(ContainSubstring("not cleaned up"))
 		})
 
-		It("should do nothing if not in sync", func(ctx context.Context) {
+		It("should preserve inactive replicas declared in externalReplicas", func(ctx context.Context) {
 			Expect(chContainers[len(chContainers)-1].Stop(ctx, new(time.Nanosecond))).To(Succeed())
 			Eventually(func() uint64 {
 				_, conn, err := cmd.getAnyConn(ctx)
@@ -523,6 +531,27 @@ var _ = Describe("commander", Ordered, Label("integration"), func() {
 				return activeCount
 			}, "1m", "1s").To(Equal(uint64(testReplicas - 1)))
 
+			cmd.cluster.Spec.ExternalReplicas = []v1.ExternalClickHouseReplica{{
+				Shard:   0,
+				Replica: testReplicas - 1,
+				Host:    fmt.Sprintf(clickhouseHostnameFormat, testReplicas-1),
+			}}
+			DeferCleanup(func() {
+				cmd.cluster.Spec.ExternalReplicas = nil
+			})
+
+			Expect(cmd.CleanupDatabaseReplicas(ctx, cmd.log, map[v1.ClickHouseReplicaID]struct{}{})).To(Succeed())
+
+			_, conn, err := cmd.getAnyConn(ctx)
+			Expect(err).ToNot(HaveOccurred())
+
+			var count uint32
+			Expect(conn.QueryRow(ctx, `SELECT MAX(total_replicas) FROM system.database_replicas`).Scan(&count)).To(Succeed())
+			Expect(count).To(Equal(uint32(testReplicas)))
+		})
+
+		It("should do nothing if not in sync", func(ctx context.Context) {
+			cmd.cluster.Spec.ExternalReplicas = nil
 			err := cmd.CleanupDatabaseReplicas(ctx, cmd.log, map[v1.ClickHouseReplicaID]struct{}{
 				{Index: testReplicas - 1}: {},
 			})

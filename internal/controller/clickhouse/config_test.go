@@ -189,6 +189,123 @@ var _ = Describe("ConfigGenerator", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(data).To(ContainSubstring("interserver_http_host: " + ctx.Cluster.InternalHostnameByID(id)))
 	})
+
+	It("should render multi-cluster Keeper peers when using keeperClusterRef", func() {
+		r := clickhouseReconciler{
+			Cluster: ctx.Cluster.DeepCopy(),
+			keeper: v1.KeeperCluster{
+				Name:      "keeper",
+				Namespace: "test-namespace",
+				Spec: v1.KeeperClusterSpec{
+					Replicas:        new(int32(2)),
+					ReplicaIDOffset: 3,
+					ClusterDomain:   "k8s.dc2",
+					ExternalPeers: []v1.ExternalKeeperPeer{
+						{ID: 6, Host: "keeper-6.dc3", ClientPort: 9181},
+						{ID: 0, Host: "keeper-0.dc1"},
+					},
+				},
+			},
+		}
+
+		data, err := clusterConfigGenerator(template.Must(template.New("").Parse(clusterConfigTemplateStr)), &r, v1.ClickHouseReplicaID{})
+		Expect(err).ToNot(HaveOccurred())
+
+		cfg := struct {
+			Zookeeper struct {
+				Nodes []struct {
+					Host   string
+					Port   int32
+					Secure int
+				}
+			}
+		}{}
+		Expect(yaml.Unmarshal([]byte(data), &cfg)).To(Succeed())
+
+		Expect(cfg.Zookeeper.Nodes).To(Equal([]struct {
+			Host   string
+			Port   int32
+			Secure int
+		}{
+			{Host: "keeper-keeper-3-0.keeper-keeper-headless.test-namespace.svc.k8s.dc2", Port: keeper.PortNative, Secure: 0},
+			{Host: "keeper-keeper-4-0.keeper-keeper-headless.test-namespace.svc.k8s.dc2", Port: keeper.PortNative, Secure: 0},
+			{Host: "keeper-0.dc1", Port: keeper.PortNative, Secure: 0},
+			{Host: "keeper-6.dc3", Port: 9181, Secure: 0},
+		}))
+	})
+
+	It("should merge local offsets and externalReplicas in remote_servers and macros", func() {
+		r := clickhouseReconciler{
+			Cluster: &v1.ClickHouseCluster{
+				Name:      "langfuse",
+				Namespace: "prod",
+				Spec: v1.ClickHouseClusterSpec{
+					Shards:          new(int32(1)),
+					Replicas:        new(int32(1)),
+					ShardIDOffset:   0,
+					ReplicaIDOffset: 1,
+					ClusterDomain:   "k8s.dc2",
+					ExternalReplicas: []v1.ExternalClickHouseReplica{
+						{Shard: 0, Replica: 0, Host: "langfuse-clickhouse-internal-0-0.prod.svc.k8s.dc1"},
+						{Shard: 0, Replica: 2, Host: "langfuse-clickhouse-internal-0-2.prod.svc.k8s.dc3", Port: 9440, TLS: v1.ExternalReplicaTLSEnabled},
+						{Shard: 1, Replica: 0, Host: "langfuse-clickhouse-internal-1-0.prod.svc.k8s.dc1", Port: 9001},
+					},
+				},
+			},
+			keeper: v1.KeeperCluster{
+				Name:      "keeper",
+				Namespace: "prod",
+				Spec:      v1.KeeperClusterSpec{Replicas: new(int32(1))},
+			},
+		}
+
+		localID := v1.ClickHouseReplicaID{ShardID: 0, Index: 1}
+		data, err := clusterConfigGenerator(template.Must(template.New("").Parse(clusterConfigTemplateStr)), &r, localID)
+		Expect(err).ToNot(HaveOccurred())
+
+		cfg := struct {
+			Macros struct {
+				Cluster string
+				Shard   int32
+				Replica int32
+			}
+			RemoteServers struct {
+				Default struct {
+					Shard []struct {
+						InternalReplication bool `yaml:"internal_replication"`
+						Replica             []struct {
+							Host   string
+							Port   int32
+							Secure int
+						}
+					}
+				}
+			} `yaml:"remote_servers"`
+		}{}
+		Expect(yaml.Unmarshal([]byte(data), &cfg)).To(Succeed())
+
+		Expect(cfg.Macros.Cluster).To(Equal(DefaultClusterName))
+		Expect(cfg.Macros.Shard).To(BeEquivalentTo(0))
+		Expect(cfg.Macros.Replica).To(BeEquivalentTo(1))
+
+		Expect(cfg.RemoteServers.Default.Shard).To(HaveLen(2))
+		Expect(cfg.RemoteServers.Default.Shard[0].Replica).To(Equal([]struct {
+			Host   string
+			Port   int32
+			Secure int
+		}{
+			{Host: "langfuse-clickhouse-internal-0-0.prod.svc.k8s.dc1", Port: PortManagement, Secure: 0},
+			{Host: "langfuse-clickhouse-internal-0-1.prod.svc.k8s.dc2", Port: PortManagement, Secure: 0},
+			{Host: "langfuse-clickhouse-internal-0-2.prod.svc.k8s.dc3", Port: 9440, Secure: 1},
+		}))
+		Expect(cfg.RemoteServers.Default.Shard[1].Replica).To(Equal([]struct {
+			Host   string
+			Port   int32
+			Secure int
+		}{
+			{Host: "langfuse-clickhouse-internal-1-0.prod.svc.k8s.dc1", Port: PortManagement, Secure: 0},
+		}))
+	})
 })
 
 func findExposedEnvVars(value any) []string {
