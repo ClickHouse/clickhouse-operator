@@ -1155,6 +1155,149 @@ var _ = Describe("ClickHouse controller", Label("clickhouse"), func() {
 			})
 		})
 
+		DescribeTable("should rejoin replica after scale-down", func(ctx context.Context, keepDisk bool) {
+			cr := testutil.NewClickHouseCluster(ns, "rejoin-empty").
+				WithStorage(defaultStorage).
+				WithReplicas(3).
+				WithKeeper(keeper.Name).
+				Cluster()
+
+			By("creating cluster CR", func() {
+				Expect(k8sClient.Create(ctx, &cr)).To(Succeed())
+				DeferCleanup(func(ctx context.Context) {
+					Expect(k8sClient.Delete(ctx, &cr)).To(Succeed())
+				})
+				env.WaitClickHouseUpdatedAndReady(ctx, &cr, 3*time.Minute)
+			})
+
+			rejoined := v1.ClickHouseReplicaID{Index: 2}
+
+			By("creating a replicated table with rows", func() {
+				chClient, err := testutil.NewClickHouseClient(ctx, podDialer, &cr)
+				Expect(err).NotTo(HaveOccurred())
+
+				defer chClient.Close()
+
+				Expect(chClient.Exec(ctx,
+					"CREATE TABLE default.scale_test (id UInt64) Engine=ReplicatedMergeTree ORDER BY id")).To(Succeed())
+				Expect(chClient.Exec(ctx, "INSERT INTO default.scale_test SELECT number FROM numbers(1000)")).To(Succeed())
+				Expect(chClient.Exec(ctx,
+					"CREATE TABLE default.dropped_table (id UInt64) Engine=ReplicatedMergeTree ORDER BY id")).To(Succeed())
+				Expect(chClient.Exec(ctx, "INSERT INTO default.dropped_table SELECT number FROM numbers(100)")).To(Succeed())
+				Expect(chClient.Exec(ctx, "CREATE DATABASE dropped_db ON CLUSTER 'default' "+
+					"ENGINE = Replicated('/clickhouse/databases/dropped_db')")).To(Succeed())
+			})
+
+			By("scaling down to deregister the replica", func() {
+				Expect(k8sClient.Get(ctx, cr.NamespacedName(), &cr)).To(Succeed())
+				*cr.Spec.Replicas = 2
+				Expect(k8sClient.Update(ctx, &cr)).To(Succeed())
+				env.WaitClickHouseUpdatedAndReady(ctx, &cr, 3*time.Minute)
+			})
+
+			By("verifying the removed replica is deregistered from the database and its tables", func() {
+				chClient, err := testutil.NewClickHouseClient(ctx, podDialer, &cr)
+				Expect(err).NotTo(HaveOccurred())
+
+				defer chClient.Close()
+
+				Eventually(func(g Gomega) {
+					for _, query := range []string{
+						"SELECT toUInt64(total_replicas) FROM system.database_replicas WHERE database = 'default'",
+						"SELECT toUInt64(total_replicas) FROM system.replicas WHERE database = 'default' AND table = 'scale_test'",
+					} {
+						var replicas uint64
+						g.Expect(chClient.QueryRowReplica(ctx, v1.ClickHouseReplicaID{Index: 0}, query, &replicas)).To(Succeed())
+						g.Expect(replicas).To(Equal(uint64(2)), query)
+					}
+				}, time.Minute).WithPolling(pollingInterval).Should(Succeed())
+			})
+
+			if !keepDisk {
+				By("discarding the removed replica's retained volume", func() {
+					pvcName := internal.PersistentVolumeName + "-" + cr.StatefulSetNameByReplicaID(rejoined) + "-0"
+
+					var pvc corev1.PersistentVolumeClaim
+					Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: pvcName}, &pvc)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, &pvc)).To(Succeed())
+
+					Eventually(func(g Gomega) {
+						err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: pvcName}, &corev1.PersistentVolumeClaim{})
+						g.Expect(k8serrors.IsNotFound(err)).To(BeTrue(), "retained PVC should be gone")
+					}, time.Minute).WithPolling(pollingInterval).Should(Succeed())
+				})
+			}
+
+			By("changing data and dropping objects the removed replica still has", func() {
+				chClient, err := testutil.NewClickHouseClient(ctx, podDialer, &cr)
+				Expect(err).NotTo(HaveOccurred())
+
+				defer chClient.Close()
+
+				Expect(chClient.Exec(ctx,
+					"INSERT INTO default.scale_test SELECT number + 1000 FROM numbers(500)")).To(Succeed())
+
+				Expect(chClient.Exec(ctx, "DROP TABLE default.dropped_table SYNC")).To(Succeed())
+
+				for _, id := range []v1.ClickHouseReplicaID{{Index: 0}, {Index: 1}} {
+					Expect(chClient.ExecReplica(ctx, id, "DROP DATABASE dropped_db SYNC")).To(Succeed())
+				}
+			})
+
+			By("recreating replica", func() {
+				Expect(k8sClient.Get(ctx, cr.NamespacedName(), &cr)).To(Succeed())
+				*cr.Spec.Replicas = 3
+				Expect(k8sClient.Update(ctx, &cr)).To(Succeed())
+			})
+
+			By("waiting for the operator to initialize the rejoined replica", func() {
+				podKey := types.NamespacedName{Namespace: ns, Name: cr.StatefulSetNameByReplicaID(rejoined) + "-0"}
+				Eventually(func(g Gomega) {
+					var pod corev1.Pod
+					g.Expect(k8sClient.Get(ctx, podKey, &pod)).To(Succeed())
+					g.Expect(ctrl.PodConditionTrue(&pod, v1.ReplicaInitializedCondition)).To(BeTrue())
+				}, 5*time.Minute).WithPolling(pollingInterval).Should(Succeed())
+			})
+
+			env.WaitClickHouseUpdatedAndReady(ctx, &cr, 3*time.Minute)
+
+			By("verifying the rejoined replica content", func() {
+				chClient, err := testutil.NewClickHouseClient(ctx, podDialer, &cr)
+				Expect(err).NotTo(HaveOccurred())
+
+				defer chClient.Close()
+
+				Expect(chClient.ExecReplica(ctx, rejoined, "SYSTEM SYNC REPLICA default.scale_test")).To(Succeed())
+
+				var rows uint64
+				Expect(chClient.QueryRowReplica(ctx, rejoined, "SELECT count() FROM default.scale_test", &rows)).To(Succeed())
+				Expect(rows).To(Equal(uint64(1500)))
+
+				// The rejoined replica still holds dropped_db locally; it must not be restored or copied back.
+				Consistently(func(g Gomega) {
+					for id := range cr.ReplicaIDs() {
+						var tables, dbs uint64
+
+						query := "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'dropped_table'"
+						g.Expect(chClient.QueryRowReplica(ctx, id, query, &tables)).To(Succeed())
+						g.Expect(tables).To(BeZero(), "replica %s", id)
+
+						query = "SELECT count() FROM system.databases WHERE name = 'dropped_db'"
+						g.Expect(chClient.QueryRowReplica(ctx, id, query, &dbs)).To(Succeed())
+
+						if !keepDisk || id != rejoined {
+							g.Expect(dbs).To(BeZero(), "replica %s", id)
+						} else {
+							g.Expect(dbs).ToNot(BeZero(), "replica %s", id)
+						}
+					}
+				}).WithTimeout(20 * time.Second).WithPolling(pollingInterval).Should(Succeed())
+			})
+		},
+			Entry("without data on disk", false),
+			Entry("with data on disk", true),
+		)
+
 		It("should support named collections in Keeper with encryption", func(ctx context.Context) {
 			cr := v1.ClickHouseCluster{
 				ObjectMeta: metav1.ObjectMeta{
