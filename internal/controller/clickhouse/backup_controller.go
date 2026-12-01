@@ -28,10 +28,6 @@ import (
 )
 
 const (
-	// backupPollInterval is the interval between the checks of a running operation.
-	backupPollInterval = 10 * time.Second
-	// backupWaitInterval is the interval between the checks of the dependencies an operation waits for.
-	backupWaitInterval = 30 * time.Second
 	// maxBackupMessageLength limits the size of the error reported in the status.
 	maxBackupMessageLength = 2048
 
@@ -433,7 +429,7 @@ func (c *BackupController) start(
 	c.setCompleted(op, metav1.ConditionFalse, v1.BackupConditionReasonInProgress, "")
 
 	if err := c.Status().Update(ctx, op.Object); err != nil {
-		return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+		return statusUpdateResult(err)
 	}
 
 	reason, action := op.startedEvent()
@@ -497,7 +493,7 @@ func (c *BackupController) complete(
 	c.setCompleted(op, metav1.ConditionTrue, v1.BackupConditionReasonSucceeded, "")
 
 	if err := c.Status().Update(ctx, op.Object); err != nil {
-		return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+		return statusUpdateResult(err)
 	}
 
 	log.Info("operation completed", "operation_id", op.Status.ID)
@@ -521,7 +517,7 @@ func (c *BackupController) fail(
 	c.setCompleted(op, metav1.ConditionFalse, reason, message)
 
 	if err := c.Status().Update(ctx, op.Object); err != nil {
-		return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+		return statusUpdateResult(err)
 	}
 
 	eventReason, action := op.failedEvent()
@@ -546,7 +542,7 @@ func (c *BackupController) wait(
 	c.setCompleted(op, metav1.ConditionFalse, reason, message)
 
 	if err := c.Status().Update(ctx, op.Object); err != nil {
-		return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+		return statusUpdateResult(err)
 	}
 
 	return ctrl.Result{RequeueAfter: backupWaitInterval}, nil
@@ -610,6 +606,16 @@ func redactSecrets(message string, stmt backupStatement) string {
 	}
 
 	return errorSummary(message)
+}
+
+// statusUpdateResult maps a failed status update to a reconcile result. A conflict is not an error:
+// the object changed since it was read, so the reconcile runs again on the fresh one.
+func statusUpdateResult(err error) (ctrl.Result, error) {
+	if k8serrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: statusConflictRequeueInterval}, nil
+	}
+
+	return ctrl.Result{}, fmt.Errorf("update status: %w", err)
 }
 
 // replicaPodAddress resolves replicas by Pod IP, as the cluster controller does: cluster DNS serves

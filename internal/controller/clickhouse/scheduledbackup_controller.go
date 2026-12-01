@@ -23,12 +23,8 @@ import (
 	util "github.com/ClickHouse/clickhouse-operator/internal/controllerutil"
 )
 
-const (
-	// scheduledBackupNameTimeLayout is the suffix added to the schedule name to name the created backups.
-	scheduledBackupNameTimeLayout = "20060102150405"
-	// maxMissedScheduleWindow bounds how far back missed runs are looked for.
-	maxMissedScheduleWindow = 7 * 24 * time.Hour
-)
+// scheduledBackupNameTimeLayout is the suffix added to the schedule name to name the created backups.
+const scheduledBackupNameTimeLayout = "20060102150405"
 
 // ScheduledBackupController reconciles ClickHouseScheduledBackup objects.
 // It creates ClickHouseBackup resources on a schedule and prunes the old ones.
@@ -86,7 +82,7 @@ func (c *ScheduledBackupController) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	if err := c.Status().Update(ctx, scheduled); err != nil {
-		return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+		return statusUpdateResult(err)
 	}
 
 	return result, nil
@@ -132,7 +128,7 @@ func (c *ScheduledBackupController) schedule(
 	scheduled.Status.LastScheduleTime = &metav1.Time{Time: due}
 
 	if active := activeBackup(backups); active != "" {
-		log.Info("skipping scheduled backup, previous backup is not finished", "backup", active)
+		log.Info("skipping scheduled backup, previous backup is not finished", "clickhousebackup", active)
 		c.Recorder.Eventf(scheduled, nil, corev1.EventTypeWarning, v1.EventReasonBackupSkipped, v1.EventActionScheduling,
 			"Skipped the run of %s: backup %s is not finished", due.UTC().Format(time.RFC3339), active)
 
@@ -148,7 +144,7 @@ func (c *ScheduledBackupController) schedule(
 		return ctrl.Result{}, fmt.Errorf("create ClickHouseBackup %s: %w", backup.Name, err)
 	}
 
-	log.Info("created scheduled backup", "backup", backup.Name, "incremental", backup.IsIncremental())
+	log.Info("created scheduled backup", "clickhousebackup", backup.Name, "incremental", backup.IsIncremental())
 	c.Recorder.Eventf(scheduled, backup, corev1.EventTypeNormal, v1.EventReasonBackupScheduled, v1.EventActionScheduling,
 		"Created backup %s", backup.Name)
 
@@ -219,7 +215,7 @@ func (c *ScheduledBackupController) prune(
 			continue
 		}
 
-		log.Info("deleting backup resource that exceeds the history limit", "backup", backups[i].Name)
+		log.Info("deleting backup resource that exceeds the history limit", "clickhousebackup", backups[i].Name)
 
 		if err := c.Delete(ctx, &backups[i]); err != nil && !k8serrors.IsNotFound(err) {
 			return nil, fmt.Errorf("delete ClickHouseBackup %s: %w", backups[i].Name, err)

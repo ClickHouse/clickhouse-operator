@@ -10,8 +10,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
@@ -866,6 +868,20 @@ var _ = When("reconciling backup resources", Ordered, func() {
 			scheduled.Spec.Template.Spec.BaseBackupRef = nil
 			scheduled.Name = "a-name-that-leaves-no-room-for-the-timestamp-suffix"
 			Expect(suite.Client.Create(ctx, scheduled)).To(MatchError(ContainSubstring("no more than 48 characters")))
+		})
+	})
+
+	Describe("status update", func() {
+		It("should retry a conflict instead of reporting an error", func() {
+			resource := schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "clickhousebackups"}
+			conflict := k8serrors.NewConflict(resource, "backup", errors.New("the object has been modified"))
+
+			result, err := statusUpdateResult(conflict)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(statusConflictRequeueInterval))
+
+			_, err = statusUpdateResult(errors.New("unavailable"))
+			Expect(err).To(MatchError(ContainSubstring("update status: unavailable")))
 		})
 	})
 })
