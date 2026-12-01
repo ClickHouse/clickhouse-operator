@@ -3,6 +3,7 @@ package clickhouse
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -77,11 +78,12 @@ type databaseDescriptor struct {
 type replicaResolver func(id v1.ClickHouseReplicaID) (string, error)
 
 type commander struct {
-	log      controllerutil.Logger
-	cluster  *v1.ClickHouseCluster
-	auth     clickhouse.Auth
-	dialer   controllerutil.DialContextFunc
-	resolver replicaResolver
+	log            controllerutil.Logger
+	cluster        *v1.ClickHouseCluster
+	auth           clickhouse.Auth
+	dialer         controllerutil.DialContextFunc
+	resolver       replicaResolver
+	caBundleLoader func(context.Context) ([]byte, error)
 
 	entry *connCacheEntry
 }
@@ -706,17 +708,22 @@ func (cmd *commander) shardPeerConn(ctx context.Context, exclude v1.ClickHouseRe
 			port = PortManagement
 		}
 
+		host := strings.Trim(ext.Host, "[]")
 		opts := &clickhouse.Options{
-			Addr:        []string{net.JoinHostPort(strings.Trim(ext.Host, "[]"), strconv.Itoa(int(port)))},
+			Addr:        []string{net.JoinHostPort(host, strconv.Itoa(int(port)))},
 			Auth:        cmd.auth,
 			DialContext: cmd.dialer,
 			DialTimeout: dialTimeout,
 		}
+
 		if ext.TLS == v1.ExternalReplicaTLSEnabled {
-			opts.TLS = &tls.Config{
-				//nolint:gosec // User managed certificate may be issued for external or custom hostnames.
-				InsecureSkipVerify: true,
+			tlsCfg, err := cmd.externalPeerTLSConfig(ctx, host)
+			if err != nil {
+				cmd.log.Warn("failed to build TLS config for external shard peer", "host", ext.Host, "error", err)
+				continue
 			}
+
+			opts.TLS = tlsCfg
 		}
 
 		conn, err := clickhouse.Open(opts)
@@ -737,6 +744,34 @@ func (cmd *commander) shardPeerConn(ctx context.Context, exclude v1.ClickHouseRe
 	}
 
 	return peerConn{}, fmt.Errorf("no reachable peer in shard %d for replica %s", exclude.ShardID, exclude)
+}
+
+func (cmd *commander) externalPeerTLSConfig(ctx context.Context, host string) (*tls.Config, error) {
+	rootCAs, err := x509.SystemCertPool()
+	if err != nil || rootCAs == nil {
+		rootCAs = x509.NewCertPool()
+	}
+
+	if cmd.cluster.Spec.Settings.TLS.CABundle != nil {
+		if cmd.caBundleLoader == nil {
+			return nil, errors.New("CA bundle configured but loader is not set")
+		}
+
+		caPEM, err := cmd.caBundleLoader(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("load CA bundle: %w", err)
+		}
+
+		if !rootCAs.AppendCertsFromPEM(caPEM) {
+			return nil, errors.New("CA bundle contains no valid PEM certificates")
+		}
+	}
+
+	return &tls.Config{
+		RootCAs:    rootCAs,
+		ServerName: strings.Trim(host, "[]"),
+		MinVersion: tls.VersionTLS12,
+	}, nil
 }
 
 func (cmd *commander) getConn(id v1.ClickHouseReplicaID) (clickhouse.Conn, error) {

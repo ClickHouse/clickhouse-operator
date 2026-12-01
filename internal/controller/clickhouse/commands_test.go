@@ -2,7 +2,16 @@ package clickhouse
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"slices"
 	"strconv"
@@ -617,5 +626,170 @@ var _ = Describe("connCache", func() {
 			return nil, nil
 		})
 		Expect(err).To(MatchError("connection cache entry is closed"))
+	})
+})
+
+var _ = Describe("externalPeerTLSConfig", func() {
+	generateTestTLS := func(dnsName string) ([]byte, tls.Certificate) {
+		caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		Expect(err).NotTo(HaveOccurred())
+
+		now := time.Now()
+		caTemplate := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "test-ca"},
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+
+		caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		Expect(err).NotTo(HaveOccurred())
+
+		leafTemplate := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: dnsName},
+			DNSNames:     []string{dnsName},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+
+		leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, &leafKey.PublicKey, caKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		return caPEM, tls.Certificate{
+			Certificate: [][]byte{leafDER},
+			PrivateKey:  leafKey,
+		}
+	}
+
+	startTLSServer := func(cert tls.Certificate) string {
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		DeferCleanup(func() {
+			_ = ln.Close()
+		})
+
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+
+					tlsConn, ok := c.(*tls.Conn)
+					if ok {
+						_ = tlsConn.Handshake()
+					}
+				}(conn)
+			}
+		}()
+
+		return ln.Addr().String()
+	}
+
+	It("verifies peer certificates using configured CA bundle and rejects untrusted servers", func(ctx context.Context) {
+		const peerHost = "peer.dc2.example.com"
+
+		caPEM, serverCert := generateTestTLS(peerHost)
+		addr := startTLSServer(serverCert)
+
+		By("accepting a peer whose certificate is signed by spec.settings.tls.caBundle")
+
+		trustedCmd := &commander{
+			cluster: &v1.ClickHouseCluster{
+				Spec: v1.ClickHouseClusterSpec{
+					Settings: v1.ClickHouseSettings{
+						TLS: v1.ClusterTLSSpec{
+							CABundle: &v1.CABundleSelector{Name: "custom-ca", Key: "ca.crt"},
+						},
+					},
+				},
+			},
+			caBundleLoader: func(context.Context) ([]byte, error) {
+				return caPEM, nil
+			},
+		}
+
+		tlsCfg, err := trustedCmd.externalPeerTLSConfig(ctx, peerHost)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tlsCfg.InsecureSkipVerify).To(BeFalse())
+		Expect(tlsCfg.MinVersion).To(Equal(uint16(tls.VersionTLS12)))
+		Expect(tlsCfg.ServerName).To(Equal(peerHost))
+
+		dialer := tls.Dialer{Config: tlsCfg}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conn.Close()).To(Succeed())
+
+		By("rejecting a peer when the CA bundle is not trusted")
+
+		untrustedCmd := &commander{
+			cluster: &v1.ClickHouseCluster{},
+		}
+
+		untrustedCfg, err := untrustedCmd.externalPeerTLSConfig(ctx, peerHost)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(untrustedCfg.InsecureSkipVerify).To(BeFalse())
+
+		untrustedDialer := tls.Dialer{Config: untrustedCfg}
+		_, err = untrustedDialer.DialContext(ctx, "tcp", addr)
+		Expect(err).To(HaveOccurred())
+
+		By("rejecting a peer whose certificate SAN does not match the host")
+
+		wrongHostCfg, err := trustedCmd.externalPeerTLSConfig(ctx, "other.dc2.example.com")
+		Expect(err).NotTo(HaveOccurred())
+
+		wrongHostDialer := tls.Dialer{Config: wrongHostCfg}
+		_, err = wrongHostDialer.DialContext(ctx, "tcp", addr)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("returns an error when CA bundle loading fails or PEM is invalid", func(ctx context.Context) {
+		clusterWithCA := &v1.ClickHouseCluster{
+			Spec: v1.ClickHouseClusterSpec{
+				Settings: v1.ClickHouseSettings{
+					TLS: v1.ClusterTLSSpec{
+						CABundle: &v1.CABundleSelector{Name: "custom-ca", Key: "ca.crt"},
+					},
+				},
+			},
+		}
+
+		_, err := (&commander{cluster: clusterWithCA}).externalPeerTLSConfig(ctx, "peer.example.com")
+		Expect(err).To(MatchError(ContainSubstring("loader is not set")))
+
+		_, err = (&commander{
+			cluster: clusterWithCA,
+			caBundleLoader: func(context.Context) ([]byte, error) {
+				return nil, errors.New("secret not found")
+			},
+		}).externalPeerTLSConfig(ctx, "peer.example.com")
+		Expect(err).To(MatchError(ContainSubstring("secret not found")))
+
+		_, err = (&commander{
+			cluster: clusterWithCA,
+			caBundleLoader: func(context.Context) ([]byte, error) {
+				return []byte("not-a-pem"), nil
+			},
+		}).externalPeerTLSConfig(ctx, "peer.example.com")
+		Expect(err).To(MatchError(ContainSubstring("no valid PEM certificates")))
 	})
 })

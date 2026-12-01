@@ -1282,7 +1282,7 @@ Use `spec.shardIDOffset`, `spec.replicaIDOffset`, and `spec.externalReplicas` to
 or replicas of a single ClickHouse cluster across Kubernetes clusters:
 
 - Set `replicaIDOffset` to place replicas of the same shard in different clusters (active-active HA
-  and datacenter failover).
+  and regional redundancy).
 - Set `shardIDOffset` to place different shards in different clusters.
 - List every remote replica in `externalReplicas` with its `(shard, replica)` coordinates and
   reachable `host` (typically the remote replica's internal headless Service

@@ -37,6 +37,8 @@ func (s *ClickHouseNetworkPolicySpec) Enabled() bool {
 // ClickHouseClusterSpec defines the desired state of ClickHouseCluster.
 // +kubebuilder:validation:XValidation:rule="has(self.keeperClusterRef) != has(self.externalKeeper)",message="exactly one of keeperClusterRef or externalKeeper must be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.externalReplicas) || self.externalReplicas.all(r, r.shard < (has(self.shardIDOffset) ? self.shardIDOffset : 0) || r.shard >= (has(self.shardIDOffset) ? self.shardIDOffset : 0) + (has(self.shards) ? self.shards : 1) || r.replica < (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) || r.replica >= (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) + (has(self.replicas) ? self.replicas : 3))",message="externalReplicas must not collide with locally managed shard and replica IDs"
+// +kubebuilder:validation:XValidation:rule="(has(self.shardIDOffset) ? self.shardIDOffset : 0) == (has(oldSelf.shardIDOffset) ? oldSelf.shardIDOffset : 0)",message="shardIDOffset is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.replicaIDOffset) ? self.replicaIDOffset : 0) == (has(oldSelf.replicaIDOffset) ? oldSelf.replicaIDOffset : 0)",message="replicaIDOffset is immutable"
 type ClickHouseClusterSpec struct {
 	// Number of replicas in the single shard.
 	// +optional
@@ -70,7 +72,7 @@ type ClickHouseClusterSpec struct {
 
 	// ExternalReplicas lists ClickHouse replicas of the same logical cluster managed outside this Kubernetes cluster
 	// (for example, by another clickhouse-operator instance in a different cluster or region).
-	// The operator includes them in remote_servers and preserves their Keeper metadata during cleanup
+	// The operator includes them in `remote_servers` and preserves their Keeper metadata during cleanup
 	// without creating Kubernetes workloads for them.
 	// +optional
 	// +listType=atomic
@@ -434,12 +436,12 @@ type ExternalKeeperNode struct {
 	Port int32 `json:"port,omitempty"`
 }
 
-// ExternalReplicaTLSPolicy controls how remote_servers connects to an external ClickHouse replica.
+// ExternalReplicaTLSPolicy controls how `remote_servers` connects to an external ClickHouse replica.
 // +kubebuilder:validation:Enum=Enabled;Disabled
 type ExternalReplicaTLSPolicy string
 
 const (
-	// ExternalReplicaTLSEnabled makes remote_servers connect to the external replica over TLS.
+	// ExternalReplicaTLSEnabled makes `remote_servers` connect to the external replica over TLS.
 	ExternalReplicaTLSEnabled ExternalReplicaTLSPolicy = "Enabled"
 	// ExternalReplicaTLSDisabled is the default policy: connections are made in plain text.
 	ExternalReplicaTLSDisabled ExternalReplicaTLSPolicy = "Disabled"
@@ -464,7 +466,7 @@ type ExternalClickHouseReplica struct {
 	// +kubebuilder:validation:MaxLength=253
 	Host string `json:"host"`
 
-	// Port is the native TCP port used for remote_servers communication.
+	// Port is the native TCP port used for `remote_servers` communication.
 	// Defaults to 9001 (the operator internal management TCP port).
 	// +optional
 	// +kubebuilder:default:=9001
@@ -472,7 +474,7 @@ type ExternalClickHouseReplica struct {
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port,omitempty"`
 
-	// TLS controls whether remote_servers connects to this external replica over TLS.
+	// TLS controls whether `remote_servers` connects to this external replica over TLS.
 	// Server certificates are verified against the system trust store and `spec.settings.tls.caBundle`.
 	// +optional
 	// +kubebuilder:default:=Disabled

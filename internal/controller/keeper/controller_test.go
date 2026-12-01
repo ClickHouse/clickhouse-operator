@@ -454,6 +454,23 @@ var _ = When("reconciling standalone KeeperCluster resource", Ordered, func() {
 		By("checking the dependent was not recreated")
 		Expect(k8serrors.IsNotFound(suite.Client.Get(ctx, stsKey, &sts))).To(BeTrue())
 	})
+
+	It("should reject mutating replicaIDOffset via CRD CEL validation", func(ctx context.Context) {
+		immutableCR := &v1.KeeperCluster{
+			Name:      "immutable-offset",
+			Namespace: "default",
+			Spec: v1.KeeperClusterSpec{
+				Replicas:        new(int32(1)),
+				ReplicaIDOffset: 10,
+			},
+		}
+		Expect(suite.Client.Create(ctx, immutableCR)).To(Succeed())
+
+		immutableCR.Spec.ReplicaIDOffset = 11
+		err := suite.Client.Update(ctx, immutableCR)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("replicaIDOffset is immutable"))
+	})
 })
 
 var _ = Describe("KeeperClustersForClickHouse", func() {

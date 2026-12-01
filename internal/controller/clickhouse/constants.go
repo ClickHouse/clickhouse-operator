@@ -48,6 +48,7 @@ const (
 	CertificateFilename = "clickhouse-server.crt"
 	KeyFilename         = "clickhouse-server.key"
 	CustomCAFilename    = "custom-ca.crt"
+	DefaultCABundleKey  = "ca.crt"
 
 	LogPath = "/var/log/clickhouse-server/"
 

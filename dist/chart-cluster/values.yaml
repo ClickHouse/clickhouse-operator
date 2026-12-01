@@ -78,7 +78,7 @@ clickhouse:
 
     # ExternalReplicas lists ClickHouse replicas of the same logical cluster managed outside this Kubernetes cluster
     # (for example, by another clickhouse-operator instance in a different cluster or region).
-    # The operator includes them in remote_servers and preserves their Keeper metadata during cleanup
+    # The operator includes them in `remote_servers` and preserves their Keeper metadata during cleanup
     # without creating Kubernetes workloads for them.
     # externalReplicas: []
 
@@ -176,7 +176,7 @@ keeper:
 
     # ExternalPeers lists Raft peers of the same Keeper ensemble managed outside this Kubernetes cluster
     # (for example, by another clickhouse-operator instance in a different cluster or region).
-    # The operator includes them in raft_configuration without creating Kubernetes workloads for them.
+    # The operator includes them in `raft_configuration` without creating Kubernetes workloads for them.
     # externalPeers: []
 
     # Additional labels that are added to resources.
@@ -200,8 +200,8 @@ keeper:
     # replicaIDOffset: 0
 
     # Number of locally managed replicas in the cluster.
-    # Must be odd (or 0) when externalPeers is empty; may be any value from 0 to 15 when externalPeers is set,
-    # as long as replicas + len(externalPeers) <= 15.
+    # Must be odd (or 0) when `externalPeers` is empty; may be any value from 0 to 15 when `externalPeers` is set,
+    # as long as `replicas + len(externalPeers) <= 15`.
     replicas: 3
 
     # Configuration parameters for ClickHouse Keeper server.

@@ -303,7 +303,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 
 		secretExists = false
 	} else {
-		r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+		r.initCommander(log)
 	}
 
 	if !r.versionProbe.Completed() {
@@ -335,7 +335,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 	}
 
 	// Create or recreate commander with new credentials
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.initCommander(log)
 
 	if !secretExists {
 		log.Info("cluster secret not found, creating", "secret", r.Cluster.SecretName())
@@ -396,7 +396,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		r.secret.Data = make(map[string][]byte)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.initCommander(log)
 
 	if !r.versionProbe.Completed() {
 		log.Info("version probe is not completed yet, skipping external secret validation")
@@ -449,7 +449,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		return chctrl.StepResult{}, fmt.Errorf("fill external secret %q: %w", r.Cluster.SecretName(), err)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.initCommander(log)
 
 	r.SetCondition(metav1.Condition{
 		Type:   v1.ClickHouseConditionTypeExternalSecretValid,
@@ -1042,4 +1042,36 @@ func (r *clickhouseReconciler) updateReplica(ctx context.Context, log ctrlutil.L
 	}
 
 	return result, nil
+}
+
+func (r *clickhouseReconciler) initCommander(log ctrlutil.Logger) {
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.commander.caBundleLoader = r.loadCABundle
+}
+
+func (r *clickhouseReconciler) loadCABundle(ctx context.Context) ([]byte, error) {
+	selector := r.Cluster.Spec.Settings.TLS.CABundle
+	if selector == nil {
+		return nil, nil
+	}
+
+	var secret corev1.Secret
+	if err := r.GetClient().Get(ctx, types.NamespacedName{
+		Namespace: r.Cluster.Namespace,
+		Name:      selector.Name,
+	}, &secret); err != nil {
+		return nil, fmt.Errorf("get CA bundle secret %q: %w", selector.Name, err)
+	}
+
+	key := selector.Key
+	if key == "" {
+		key = DefaultCABundleKey
+	}
+
+	data, ok := secret.Data[key]
+	if !ok || len(data) == 0 {
+		return nil, fmt.Errorf("CA bundle secret %q is missing key %q", selector.Name, key)
+	}
+
+	return data, nil
 }

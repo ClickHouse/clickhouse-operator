@@ -37,10 +37,11 @@ func (s *KeeperNetworkPolicySpec) Enabled() bool {
 // +kubebuilder:validation:XValidation:rule="(has(self.externalPeers) && size(self.externalPeers) > 0) || !has(self.replicas) || self.replicas == 0 || self.replicas % 2 == 1",message="replicas must be odd (or 0) unless externalPeers is configured"
 // +kubebuilder:validation:XValidation:rule="!has(self.externalPeers) || (has(self.replicas) ? self.replicas : 3) + size(self.externalPeers) <= 15",message="total Keeper ensemble size (replicas + externalPeers) must not exceed 15"
 // +kubebuilder:validation:XValidation:rule="!has(self.externalPeers) || self.externalPeers.all(p, p.id < (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) || p.id >= (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) + (has(self.replicas) ? self.replicas : 3))",message="externalPeers must not collide with locally managed replica IDs"
+// +kubebuilder:validation:XValidation:rule="(has(self.replicaIDOffset) ? self.replicaIDOffset : 0) == (has(oldSelf.replicaIDOffset) ? oldSelf.replicaIDOffset : 0)",message="replicaIDOffset is immutable"
 type KeeperClusterSpec struct {
 	// Number of locally managed replicas in the cluster.
-	// Must be odd (or 0) when externalPeers is empty; may be any value from 0 to 15 when externalPeers is set,
-	// as long as replicas + len(externalPeers) <= 15.
+	// Must be odd (or 0) when `externalPeers` is empty; may be any value from 0 to 15 when `externalPeers` is set,
+	// as long as `replicas + len(externalPeers) <= 15`.
 	// +optional
 	// +kubebuilder:default:=3
 	// +kubebuilder:validation:Enum=0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15
@@ -58,7 +59,7 @@ type KeeperClusterSpec struct {
 
 	// ExternalPeers lists Raft peers of the same Keeper ensemble managed outside this Kubernetes cluster
 	// (for example, by another clickhouse-operator instance in a different cluster or region).
-	// The operator includes them in raft_configuration without creating Kubernetes workloads for them.
+	// The operator includes them in `raft_configuration` without creating Kubernetes workloads for them.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=14

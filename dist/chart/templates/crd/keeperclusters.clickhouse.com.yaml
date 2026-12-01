@@ -828,7 +828,7 @@ spec:
                 description: |-
                   ExternalPeers lists Raft peers of the same Keeper ensemble managed outside this Kubernetes cluster
                   (for example, by another clickhouse-operator instance in a different cluster or region).
-                  The operator includes them in raft_configuration without creating Kubernetes workloads for them.
+                  The operator includes them in `raft_configuration` without creating Kubernetes workloads for them.
                 items:
                   description: ExternalKeeperPeer addresses a single Raft peer of
                     a Keeper ensemble managed outside this Kubernetes cluster.
@@ -3259,8 +3259,8 @@ spec:
                 default: 3
                 description: |-
                   Number of locally managed replicas in the cluster.
-                  Must be odd (or 0) when externalPeers is empty; may be any value from 0 to 15 when externalPeers is set,
-                  as long as replicas + len(externalPeers) <= 15.
+                  Must be odd (or 0) when `externalPeers` is empty; may be any value from 0 to 15 when `externalPeers` is set,
+                  as long as `replicas + len(externalPeers) <= 15`.
                 enum:
                 - 0
                 - 1
@@ -3694,6 +3694,9 @@ spec:
                 (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) || p.id >=
                 (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) + (has(self.replicas)
                 ? self.replicas : 3))'
+            - message: replicaIDOffset is immutable
+              rule: '(has(self.replicaIDOffset) ? self.replicaIDOffset : 0) == (has(oldSelf.replicaIDOffset)
+                ? oldSelf.replicaIDOffset : 0)'
           status:
             description: KeeperClusterStatus defines the observed state of KeeperCluster.
             properties:
