@@ -268,13 +268,13 @@ func (r *clickhouseReconciler) reconcilePodDisruptionBudget(ctx context.Context,
 		}
 
 		for _, pdb := range disruptionBudgets.Items {
-			shardID, err := strconv.Atoi(pdb.Labels[ctrlutil.LabelClickHouseShardID])
+			shardID, err := strconv.ParseInt(pdb.Labels[ctrlutil.LabelClickHouseShardID], 10, 32)
 			if err != nil {
 				log.Warn("failed to get shard ID from PodDisruptionBudget labels", "poddisruptionbudget", pdb.Name, "error", err)
 				continue
 			}
 
-			if !pdbEnabled || r.Cluster.ShardObsolete(int32(shardID)) { //nolint:gosec // Shard IDs are bounded by CRD validation.
+			if !pdbEnabled || r.Cluster.ShardObsolete(int32(shardID)) {
 				log.Info("removing PodDisruptionBudget", "poddisruptionbudget", pdb.Name)
 
 				if err := r.Delete(ctx, &pdb, v1.EventActionReconciling); err != nil {
