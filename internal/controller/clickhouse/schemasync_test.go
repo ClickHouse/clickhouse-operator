@@ -58,6 +58,7 @@ var _ = Describe("schema sync steps", func() {
 		initialized         bool
 		defaultDBReplicated *bool // nil: the default database step failed
 		databasesSynced     bool
+		restored            bool
 		admitted            bool
 	}
 
@@ -71,6 +72,7 @@ var _ = Describe("schema sync steps", func() {
 			sync := schemaSyncResult{
 				defaultDBReplicated: map[v1.ClickHouseReplicaID]bool{},
 				databasesSynced:     map[v1.ClickHouseReplicaID]bool{id: c.databasesSynced},
+				restored:            map[v1.ClickHouseReplicaID]bool{id: c.restored},
 			}
 			if c.defaultDBReplicated != nil {
 				sync.defaultDBReplicated[id] = *c.defaultDBReplicated
@@ -86,11 +88,13 @@ var _ = Describe("schema sync steps", func() {
 		Entry("admits every desired replica when sync is disabled",
 			admissionCase{syncDisabled: true, admitted: true}),
 		Entry("admits a replica whose populated default database stays non-Replicated",
-			admissionCase{defaultDBReplicated: new(false), databasesSynced: true, admitted: true}),
+			admissionCase{defaultDBReplicated: new(false), databasesSynced: true, restored: true, admitted: true}),
 		Entry("holds a replica whose default database step failed",
-			admissionCase{databasesSynced: true}),
+			admissionCase{databasesSynced: true, restored: true}),
 		Entry("holds a replica whose databases are not synced",
 			admissionCase{defaultDBReplicated: new(true)}),
+		Entry("holds a replica whose Keeper registration is not restored",
+			admissionCase{defaultDBReplicated: new(true), databasesSynced: true}),
 	)
 
 	It("reports SchemaSyncDisabled even when the schema sync steps did not run", func(ctx context.Context) {
@@ -120,5 +124,22 @@ var _ = Describe("schema sync steps", func() {
 		cond := meta.FindStatusCondition(r.Cluster.Status.Conditions, v1.ClickHouseConditionTypeSchemaInSync)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Reason).To(Equal(v1.ClickHouseConditionReplicasInSync))
+	})
+
+	It("reports ReplicaRestorePending while a joining replica's Keeper registration is not restored", func(ctx context.Context) {
+		joining := v1.ClickHouseReplicaID{ShardID: 0, Index: 1}
+		r := reconciler(true, map[v1.ClickHouseReplicaID]replicaState{joining: replica(false)}, schemaSyncResult{
+			defaultDBReplicated:    map[v1.ClickHouseReplicaID]bool{joining: true},
+			databasesSynced:        map[v1.ClickHouseReplicaID]bool{joining: true},
+			staleReplicasCleanedUp: true,
+		})
+		r.reachableReplicas = []v1.ClickHouseReplicaID{joining}
+
+		_, err := r.reconcileSyncCondition(ctx, log)
+		Expect(err).NotTo(HaveOccurred())
+
+		cond := meta.FindStatusCondition(r.Cluster.Status.Conditions, v1.ClickHouseConditionTypeSchemaInSync)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal(v1.ClickHouseConditionReplicaRestorePending))
 	})
 })

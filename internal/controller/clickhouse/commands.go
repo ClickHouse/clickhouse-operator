@@ -6,8 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
+	"strconv"
+	"strings"
+	"time"
 
+	chproto "github.com/ClickHouse/ch-go/proto"
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
@@ -45,9 +50,13 @@ GROUP BY database, shard_id, replica_id
 SETTINGS skip_unavailable_shards=1`
 	createDefaultDatabaseQuery = `CREATE DATABASE IF NOT EXISTS default UUID ?
 		ENGINE=Replicated('/clickhouse/databases/default', '{shard}', '{replica}')`
-
-	// codeReplicaAlreadyExists is the ClickHouse REPLICA_ALREADY_EXISTS error code.
-	codeReplicaAlreadyExists = 253
+	databaseReplicasQuery = `SELECT database, '' AS table, 'default' AS zookeeper_name, replica_path FROM system.database_replicas`
+	// A table that lost its replica path is readonly.
+	readonlyTableReplicasQuery = `SELECT database, table, zookeeper_name, replica_path FROM system.replicas WHERE is_readonly`
+	// system.zookeeper reads a single Keeper per query.
+	zookeeperChildrenQuery = `SELECT path, name, ctime FROM system.zookeeper WHERE zookeeperName = ? AND path IN ?`
+	tableReplicasQuery     = `SELECT database, table, zookeeper_name, zookeeper_path FROM system.replicas WHERE database IN ?`
+	localTablesQuery       = `SELECT database, name FROM system.tables WHERE database IN ?`
 )
 
 type databaseDescriptor struct {
@@ -60,12 +69,37 @@ type databaseDescriptor struct {
 // replicaResolver returns the host:port address of the replica management endpoint.
 type replicaResolver func(id v1.ClickHouseReplicaID) (string, error)
 
+// replicaPeerFilter reports whether a replica can resolve Keeper paths of its shard's tables for its peers.
+type replicaPeerFilter func(id v1.ClickHouseReplicaID) bool
+
+type replicaRegistration struct {
+	Database      string `ch:"database"`
+	Table         string `ch:"table"`
+	ZookeeperName string `ch:"zookeeper_name"`
+	ReplicaPath   string `ch:"replica_path"`
+}
+
+// znode is a node of the default or an auxiliary Keeper.
+type znode struct {
+	Keeper string `ch:"zookeeper_name"`
+	Path   string `ch:"zookeeper_path"`
+}
+
+func (r replicaRegistration) String() string {
+	if r.Table == "" {
+		return r.Database
+	}
+
+	return r.Database + "." + r.Table
+}
+
 type commander struct {
 	log      controllerutil.Logger
 	cluster  *v1.ClickHouseCluster
 	auth     clickhouse.Auth
 	dialer   controllerutil.DialContextFunc
 	resolver replicaResolver
+	peers    replicaPeerFilter
 
 	entry *connCacheEntry
 }
@@ -92,7 +126,15 @@ func newObservingCommander(log controllerutil.Logger, cluster *v1.ClickHouseClus
 	}, true
 }
 
-func newCommander(log controllerutil.Logger, cluster *v1.ClickHouseCluster, secret *corev1.Secret, dialer controllerutil.DialContextFunc, resolver replicaResolver, cache *connCache) *commander {
+func newCommander(
+	log controllerutil.Logger,
+	cluster *v1.ClickHouseCluster,
+	secret *corev1.Secret,
+	dialer controllerutil.DialContextFunc,
+	resolver replicaResolver,
+	peers replicaPeerFilter,
+	cache *connCache,
+) *commander {
 	log = log.Named("commander")
 	credHash, _ := controllerutil.DeepHashObject(secret.Data[SecretKeyManagementPassword])
 
@@ -102,6 +144,7 @@ func newCommander(log controllerutil.Logger, cluster *v1.ClickHouseCluster, secr
 		cluster:  cluster,
 		dialer:   dialer,
 		resolver: resolver,
+		peers:    peers,
 		auth: clickhouse.Auth{
 			Username: OperatorManagementUsername,
 			Password: string(secret.Data[SecretKeyManagementPassword]),
@@ -155,27 +198,16 @@ func (cmd *commander) Warnings(ctx context.Context, id v1.ClickHouseReplicaID) (
 		return nil, fmt.Errorf("failed to get connection for replica %s: %w", id, err)
 	}
 
-	var warnings []string
-
-	rows, err := conn.Query(ctx, "SELECT message FROM system.warnings")
-	if err != nil {
+	var rows []struct {
+		Message string `ch:"message"`
+	}
+	if err := conn.Select(ctx, &rows, "SELECT message FROM system.warnings"); err != nil {
 		return nil, fmt.Errorf("failed to query system.warnings on replica %s: %w", id, err)
 	}
-	defer func() {
-		_ = rows.Close()
-	}()
 
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("failed to get data from system.warnings: replica %s, %w", id, err)
-		}
-
-		warnings = append(warnings, raw)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("failed to scan data from system.warnings %s: %w", id, err)
+	warnings := make([]string, 0, len(rows))
+	for _, row := range rows {
+		warnings = append(warnings, row.Message)
 	}
 
 	return warnings, nil
@@ -264,27 +296,14 @@ func (cmd *commander) Databases(ctx context.Context, id v1.ClickHouseReplicaID) 
 		return nil, fmt.Errorf("failed to get connection for replica %s: %w", id, err)
 	}
 
-	rows, err := conn.Query(ctx, listDatabasesQuery)
-	if err != nil {
+	var rows []databaseDescriptor
+	if err := conn.Select(ctx, &rows, listDatabasesQuery); err != nil {
 		return nil, fmt.Errorf("failed to query databases on replica %s: %w", id, err)
 	}
 
-	defer func() {
-		_ = rows.Close()
-	}()
-
-	databases := map[string]databaseDescriptor{}
-	for rows.Next() {
-		var db databaseDescriptor
-		if err := rows.ScanStruct(&db); err != nil {
-			return nil, fmt.Errorf("failed to scan database row on replica %s: %w", id, err)
-		}
-
+	databases := make(map[string]databaseDescriptor, len(rows))
+	for _, db := range rows {
 		databases[db.Name] = db
-	}
-
-	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("failed to fetch all database rows on replica %s: %w", id, err)
 	}
 
 	return databases, nil
@@ -301,7 +320,7 @@ func (cmd *commander) CreateDatabases(ctx context.Context, log controllerutil.Lo
 
 		log.Info("creating database", "replica_id", id, "database", name)
 
-		if err = cmd.createDatabase(ctx, log, conn, id, name, fmt.Sprintf(
+		if err = cmd.createDatabase(ctx, log, conn, id, name, desc.IsReplicated, fmt.Sprintf(
 			"CREATE DATABASE IF NOT EXISTS {database:Identifier} UUID '%s' ENGINE = %s",
 			desc.UUID, desc.EngineFull,
 		)); err != nil {
@@ -363,7 +382,7 @@ func (cmd *commander) EnsureReplicaDefaultDatabaseEngine(ctx context.Context, lo
 	log.Info("creating replicated default database")
 
 	defaultDatabaseUUID := uuid.NewSHA1(uuid.Nil, []byte(cmd.cluster.SpecificName())).String()
-	if err = cmd.createDatabase(ctx, log, conn, id, "default", createDefaultDatabaseQuery, defaultDatabaseUUID); err != nil {
+	if err = cmd.createDatabase(ctx, log, conn, id, "default", true, createDefaultDatabaseQuery, defaultDatabaseUUID); err != nil {
 		return false, fmt.Errorf("create default replicated database %s: %w", id, err)
 	}
 
@@ -421,46 +440,21 @@ func (cmd *commander) SyncReplica(ctx context.Context, log controllerutil.Logger
 		}
 	}
 
-	type replicatedTable struct {
-		database string
-		name     string
+	var replicatedTables []struct {
+		Database string `ch:"database"`
+		Name     string `ch:"name"`
 	}
-
-	var replicatedTables []replicatedTable
-
-	rows, err := conn.Query(ctx, `SELECT database, name FROM system.tables WHERE engine LIKE 'Replicated%'`)
-	if err != nil {
+	if err := conn.Select(ctx, &replicatedTables, `SELECT database, name FROM system.tables WHERE engine LIKE 'Replicated%'`); err != nil {
 		errs = append(errs, fmt.Errorf("query replicated tables: %w", err))
 		return errs
 	}
 
-	defer func() {
-		_ = rows.Close()
-	}()
-
-	for rows.Next() {
-		var dbName, tableName string
-		if err := rows.Scan(&dbName, &tableName); err != nil {
-			errs = append(errs, fmt.Errorf("scan replicated table row: %w", err))
-			continue
-		}
-
-		replicatedTables = append(replicatedTables, replicatedTable{database: dbName, name: tableName})
-	}
-
-	if err = rows.Err(); err != nil {
-		errs = append(errs, fmt.Errorf("fetch replicated table rows: %w", err))
-	}
-
 	for _, table := range replicatedTables {
-		log.Debug("syncing table replica", "database", table.database, "table", table.name)
+		log.Debug("syncing table replica", "database", table.Database, "table", table.Name)
 
-		syncCtx := clickhouse.Context(ctx, clickhouse.WithParameters(clickhouse.Parameters{
-			"database": table.database,
-			"table":    table.name,
-		}))
+		syncCtx := tableCtx(ctx, table.Database, table.Name)
 		if err = conn.Exec(syncCtx, "SYSTEM SYNC REPLICA {database:Identifier}.{table:Identifier} LIGHTWEIGHT"); err != nil {
-			errs = append(errs, fmt.Errorf("sync replica %s.%s: %w", table.database, table.name, err))
+			errs = append(errs, fmt.Errorf("sync replica %s.%s: %w", table.Database, table.Name, err))
 		}
 	}
 
@@ -480,46 +474,42 @@ func (cmd *commander) CleanupDatabaseReplicas(
 
 	log = log.With("replica_id", id)
 
-	rows, err := conn.Query(ctx, listStaleDatabaseReplicasQuery, cmd.cluster.Shards(), cmd.cluster.Replicas())
-	if err != nil {
+	var staleReplicas []struct {
+		Database string `ch:"database"`
+		ShardID  int32  `ch:"shard_id"`
+		Index    int32  `ch:"replica_id"`
+		IsActive bool   `ch:"is_active"`
+	}
+	if err := conn.Select(ctx, &staleReplicas, listStaleDatabaseReplicasQuery, cmd.cluster.Shards(), cmd.cluster.Replicas()); err != nil {
 		return fmt.Errorf("query stale database replicas %v: %w", id, err)
 	}
 
-	defer func() {
-		_ = rows.Close()
-	}()
-
-	total := 0
 	succeed := 0
 
-	for rows.Next() {
-		var (
-			database string
-			toDrop   v1.ClickHouseReplicaID
-			isActive bool
-		)
-
-		total++
-
-		if err = rows.Scan(&database, &toDrop.ShardID, &toDrop.Index, &isActive); err != nil {
-			log.Warn("failed to scan stale database replica", "error", err)
-			continue
-		}
+	for _, stale := range staleReplicas {
+		database := stale.Database
+		toDrop := v1.ClickHouseReplicaID{ShardID: stale.ShardID, Index: stale.Index}
 
 		if _, ok := running[toDrop]; ok {
 			log.Debug("skipping stale database replica cleanup that is still running", "database", database, "replica_id", toDrop)
 			continue
 		}
 
-		if isActive {
+		if stale.IsActive {
 			log.Debug("stale database replica is still active, skipping", "database", database, "replica_id", toDrop)
 			continue
 		}
 
 		log.Info("deleting stale database replica", "database", database, "replica_id", toDrop)
 
-		// Both parameters don't support query parameters, and arg binding doesn't support identifiers
-		err = conn.Exec(ctx, fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%d|%d' FROM DATABASE `%s`", toDrop.ShardID, toDrop.Index, database))
+		if toDrop.ShardID < cmd.cluster.Shards() {
+			err = cmd.dropStaleReplicaMetadata(ctx, toDrop, database)
+		} else {
+			// A removed shard has no surviving peer for table-level paths; its data is dropped by design.
+			// Both parameters don't support query parameters, and arg binding doesn't support identifiers
+			err = conn.Exec(ctx, fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%d|%d' FROM DATABASE %s", toDrop.ShardID, toDrop.Index, quoteIdentifier(database)))
+		}
+
 		if err != nil {
 			log.Warn("failed to drop stale database replica", "replica_id", toDrop, "error", err)
 			continue
@@ -528,43 +518,77 @@ func (cmd *commander) CleanupDatabaseReplicas(
 		succeed++
 	}
 
-	if err := rows.Err(); err != nil {
-		if succeed > 0 {
-			return fmt.Errorf("some stale replicas were cleaned up (%d/%d) but failed to fetch all stale database replica rows: %w", succeed, total, err)
-		}
-		return fmt.Errorf("failed to fetch all stale database replica rows : %w", err)
-	}
-
-	if total != succeed {
-		return fmt.Errorf("some stale replicas are not cleaned up: %d/%d", succeed, total)
+	if succeed != len(staleReplicas) {
+		return fmt.Errorf("some stale replicas are not cleaned up: %d/%d", succeed, len(staleReplicas))
 	}
 
 	return nil
 }
 
-func isReplicaAlreadyExists(err error) bool {
-	var exc *clickhouse.Exception
+// RestoreReplica re-registers the replica's databases, then tables, that lost their Keeper registration, and syncs its databases.
+func (cmd *commander) RestoreReplica(ctx context.Context, log controllerutil.Logger, id v1.ClickHouseReplicaID) error {
+	log = log.With("replica_id", id)
 
-	return errors.As(err, &exc) && exc.Code == codeReplicaAlreadyExists
+	conn, err := cmd.getConn(id)
+	if err != nil {
+		return fmt.Errorf("failed to get connection for replica %s: %w", id, err)
+	}
+
+	databases, err := restoreRegistrations(ctx, log, conn, databaseReplicasQuery, "SYSTEM RESTORE DATABASE REPLICA {database:Identifier}")
+	if err != nil {
+		return fmt.Errorf("restore databases of replica %s: %w", id, err)
+	}
+
+	// A previous incarnation's table registrations wedge the database recovery on a fresh volume.
+	if err := cmd.dropLeakedTableReplicas(ctx, log, conn, id, databases); err != nil {
+		return fmt.Errorf("drop leaked table registrations of replica %s: %w", id, err)
+	}
+
+	// Lets the database recovery move or recreate its tables before they are restored.
+	for _, database := range databases {
+		if err := conn.Exec(dbCtx(ctx, database.Database), "SYSTEM SYNC DATABASE REPLICA {database:Identifier}"); err != nil {
+			return fmt.Errorf("sync database %s on replica %s: %w", database, id, err)
+		}
+	}
+
+	if _, err := restoreRegistrations(ctx, log, conn, readonlyTableReplicasQuery, "SYSTEM RESTORE REPLICA {database:Identifier}.{table:Identifier}"); err != nil {
+		return fmt.Errorf("restore tables of replica %s: %w", id, err)
+	}
+
+	return nil
 }
 
-// createDatabase runs a CREATE DATABASE statement on replica id. REPLICA_ALREADY_EXISTS on a replica
-// with no local copy of the database means its metadata in Keeper outlived the volume; the stale
-// metadata is dropped from a shard peer and the statement is retried.
+func isErrorCode(err error, code chproto.Error) bool {
+	var exc *clickhouse.Exception
+
+	return errors.As(err, &exc) && chproto.Error(exc.Code) == code
+}
+
+// createDatabase creates a database the replica has no local copy of, dropping a previous incarnation's leftovers first.
 func (cmd *commander) createDatabase(
 	ctx context.Context,
 	log controllerutil.Logger,
 	conn clickhouse.Conn,
 	id v1.ClickHouseReplicaID,
-	database, query string,
+	database string,
+	replicated bool,
+	query string,
 	args ...any,
 ) error {
+	// Leaked table replicas wedge the database's DDL recovery, RestoreReplica retries if this fails.
+	if replicated && cmd.cluster.Replicas() > 1 {
+		if err := cmd.dropStaleTableReplicas(ctx, id, database); err != nil {
+			log.Debug("failed to drop stale table registrations of the replica",
+				"replica_id", id, "database", database, "error", err)
+		}
+	}
+
 	err := conn.Exec(ctx, query, args...)
 	if err == nil {
 		return nil
 	}
 
-	if !isReplicaAlreadyExists(err) {
+	if !isErrorCode(err, chproto.ErrReplicaAlreadyExists) {
 		return fmt.Errorf("create database %s: %w", database, err)
 	}
 
@@ -581,41 +605,199 @@ func (cmd *commander) createDatabase(
 	return nil
 }
 
-// dropStaleReplicaMetadata removes the replica's metadata for the database from Keeper: the database
-// replica entry and the per-table replica entries. It runs on a peer of the same shard because
-// SYSTEM DROP REPLICA resolves table paths from the tables local to the executing host; both
-// statements refuse to drop an active replica.
+// dropStaleReplicaMetadata drops the replica's table and database registrations through a same-shard peer.
 func (cmd *commander) dropStaleReplicaMetadata(ctx context.Context, id v1.ClickHouseReplicaID, database string) error {
 	peer, conn, err := cmd.shardPeerConn(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	// Neither statement accepts query parameters for these positions.
-	for _, query := range []string{
-		fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%d|%d' FROM DATABASE `%s`", id.ShardID, id.Index, database),
-		fmt.Sprintf("SYSTEM DROP REPLICA '%d' FROM DATABASE `%s`", id.Index, database),
-	} {
-		if err := conn.Exec(ctx, query); err != nil {
-			return fmt.Errorf("on peer %s: %w", peer, err)
-		}
+	// The statement does not accept query parameters for these positions.
+	if err := conn.Exec(ctx, fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%d' FROM SHARD '%d' FROM DATABASE %s WITH TABLES",
+		id.Index, id.ShardID, quoteIdentifier(database))); err != nil {
+		return fmt.Errorf("on peer %s: %w", peer, err)
 	}
 
 	return nil
 }
 
+// dropStaleTableReplicas drops the replica's table registrations of the database through a same-shard peer.
+func (cmd *commander) dropStaleTableReplicas(ctx context.Context, id v1.ClickHouseReplicaID, database string) error {
+	peer, conn, err := cmd.shardPeerConn(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	// The statement does not accept query parameters for these positions.
+	if err := conn.Exec(ctx, fmt.Sprintf("SYSTEM DROP REPLICA '%d' FROM DATABASE %s", id.Index, quoteIdentifier(database))); err != nil {
+		return fmt.Errorf("on peer %s: %w", peer, err)
+	}
+
+	return nil
+}
+
+// dropLeakedTableReplicas drops, through a same-shard peer, the replica's Keeper registrations of tables it does not have.
+func (cmd *commander) dropLeakedTableReplicas(
+	ctx context.Context,
+	log controllerutil.Logger,
+	conn clickhouse.Conn,
+	id v1.ClickHouseReplicaID,
+	databases []replicaRegistration,
+) error {
+	if len(databases) == 0 {
+		return nil
+	}
+
+	peer, peerConn, err := cmd.shardPeerConn(ctx, id)
+	if err != nil {
+		log.Debug("no reachable shard peer to check table registrations", "error", err)
+		return nil
+	}
+
+	names := make([]any, 0, len(databases))
+	for _, database := range databases {
+		names = append(names, database.Database)
+	}
+
+	type tableReplica struct {
+		znode
+
+		Database string `ch:"database"`
+		Table    string `ch:"table"`
+	}
+
+	var peerTables []tableReplica
+	if err := peerConn.Select(ctx, &peerTables, tableReplicasQuery, clickhouse.GroupSet{Value: names}); err != nil {
+		return fmt.Errorf("query replicated tables on peer %s: %w", peer, err)
+	}
+
+	type tableName struct {
+		Database string `ch:"database"`
+		Name     string `ch:"name"`
+	}
+
+	var localTables []tableName
+	if err := conn.Select(ctx, &localTables, localTablesQuery, clickhouse.GroupSet{Value: names}); err != nil {
+		return fmt.Errorf("query local tables: %w", err)
+	}
+
+	var localReplicas []tableReplica
+	if err := conn.Select(ctx, &localReplicas, tableReplicasQuery, clickhouse.GroupSet{Value: names}); err != nil {
+		return fmt.Errorf("query local replicated tables: %w", err)
+	}
+
+	localNames := map[tableName]bool{}
+	for _, table := range localTables {
+		localNames[table] = true
+	}
+
+	localPaths := map[znode]bool{}
+	for _, table := range localReplicas {
+		localPaths[table.znode] = true
+	}
+
+	// A table renamed meanwhile keeps its Keeper path, one still loading is only listed by name.
+	missing := slices.DeleteFunc(peerTables, func(table tableReplica) bool {
+		return localNames[tableName{table.Database, table.Table}] || localPaths[table.znode]
+	})
+
+	replicasNodes := make([]znode, 0, len(missing))
+	for _, table := range missing {
+		replicasNodes = append(replicasNodes, znode{table.Keeper, path.Join(table.Path, "replicas")})
+	}
+
+	replicas, err := zookeeperChildren(ctx, peerConn, replicasNodes)
+	if err != nil {
+		return err
+	}
+
+	var started time.Time
+	if err := conn.QueryRow(ctx, "SELECT now() - uptime()").Scan(&started); err != nil {
+		return fmt.Errorf("query server start time: %w", err)
+	}
+
+	var errs []error
+
+	for _, table := range missing {
+		// A registration created since the server start belongs to a table the database recovery is creating.
+		created, ok := replicas[znode{table.Keeper, path.Join(table.Path, "replicas")}][strconv.Itoa(int(id.Index))]
+		if !ok || !created.Before(started) {
+			continue
+		}
+
+		log.Info("dropping leaked table registration", "database", table.Database, "table", table.Table)
+
+		query := fmt.Sprintf("SYSTEM DROP REPLICA '%d' FROM TABLE {database:Identifier}.{table:Identifier}", id.Index)
+		if err := peerConn.Exec(tableCtx(ctx, table.Database, table.Table), query); err != nil {
+			errs = append(errs, fmt.Errorf("drop replica of %s.%s on peer %s: %w", table.Database, table.Table, peer, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// restoreRegistrations restores the listed objects whose replica path is gone and returns those not dropped from the cluster.
+func restoreRegistrations(ctx context.Context, log controllerutil.Logger, conn clickhouse.Conn, query, restore string) ([]replicaRegistration, error) {
+	var registrations []replicaRegistration
+	if err := conn.Select(ctx, &registrations, query); err != nil {
+		return nil, fmt.Errorf("query replica registrations: %w", err)
+	}
+
+	replicasNodes := make([]znode, 0, len(registrations))
+	for _, registration := range registrations {
+		replicasNodes = append(replicasNodes, znode{registration.ZookeeperName, path.Dir(registration.ReplicaPath)})
+	}
+
+	replicas, err := zookeeperChildren(ctx, conn, replicasNodes)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		alive []replicaRegistration
+		errs  []error
+	)
+
+	for _, registration := range registrations {
+		siblings := replicas[znode{registration.ZookeeperName, path.Dir(registration.ReplicaPath)}]
+
+		// The last replica dropping an object removes its whole path; restoring it then would resurrect the object.
+		if len(siblings) == 0 {
+			log.Warn("dropped from the cluster while the replica was away, drop it on the replica",
+				"database", registration.Database, "table", registration.Table)
+			continue
+		}
+
+		if _, registered := siblings[path.Base(registration.ReplicaPath)]; !registered {
+			log.Info("restoring replica registration", "database", registration.Database, "table", registration.Table)
+
+			if err := conn.Exec(tableCtx(ctx, registration.Database, registration.Table), restore); err != nil {
+				errs = append(errs, fmt.Errorf("restore replica of %s: %w", registration, err))
+				continue
+			}
+		}
+
+		alive = append(alive, registration)
+	}
+
+	return alive, errors.Join(errs...)
+}
+
+// shardPeerConn returns a reachable shard peer, preferring the ones the peer filter accepts.
 func (cmd *commander) shardPeerConn(ctx context.Context, exclude v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, clickhouse.Conn, error) {
-	for id := range cmd.cluster.ReplicaIDs() {
-		if id.ShardID != exclude.ShardID || id.Index == exclude.Index {
-			continue
-		}
+	for _, preferred := range []bool{true, false} {
+		for id := range cmd.cluster.ReplicaIDs() {
+			if id.ShardID != exclude.ShardID || id.Index == exclude.Index || (cmd.peers != nil && cmd.peers(id)) != preferred {
+				continue
+			}
 
-		conn, err := cmd.getConn(id)
-		if err != nil || conn.Ping(ctx) != nil {
-			continue
-		}
+			conn, err := cmd.getConn(id)
+			if err != nil || conn.Ping(ctx) != nil {
+				continue
+			}
 
-		return id, conn, nil
+			return id, conn, nil
+		}
 	}
 
 	return v1.ClickHouseReplicaID{}, nil, fmt.Errorf("no reachable peer in shard %d for replica %s", exclude.ShardID, exclude)
@@ -648,8 +830,52 @@ func (cmd *commander) getAnyConn(ctx context.Context) (v1.ClickHouseReplicaID, c
 	return cmd.entry.AnyConn(ctx)
 }
 
+// zookeeperChildren lists the children of the given Keeper nodes with their creation time; a missing node has none.
+func zookeeperChildren(ctx context.Context, conn clickhouse.Conn, nodes []znode) (map[znode]map[string]time.Time, error) {
+	paths := map[string][]any{}
+	for _, node := range nodes {
+		paths[node.Keeper] = append(paths[node.Keeper], node.Path)
+	}
+
+	children := map[znode]map[string]time.Time{}
+
+	for keeper, keeperPaths := range paths {
+		var rows []struct {
+			Path  string    `ch:"path"`
+			Name  string    `ch:"name"`
+			Ctime time.Time `ch:"ctime"`
+		}
+		if err := conn.Select(ctx, &rows, zookeeperChildrenQuery, keeper, clickhouse.GroupSet{Value: keeperPaths}); err != nil {
+			return nil, fmt.Errorf("query children of %s Keeper nodes: %w", keeper, err)
+		}
+
+		for _, row := range rows {
+			node := znode{keeper, row.Path}
+			if children[node] == nil {
+				children[node] = map[string]time.Time{}
+			}
+
+			children[node][row.Name] = row.Ctime
+		}
+	}
+
+	return children, nil
+}
+
+// quoteIdentifier back-quotes a name for the statement positions that do not accept query parameters.
+func quoteIdentifier(name string) string {
+	return "`" + strings.NewReplacer(`\`, `\\`, "`", "\\`").Replace(name) + "`"
+}
+
 func dbCtx(ctx context.Context, db string) context.Context {
 	return clickhouse.Context(ctx, clickhouse.WithParameters(clickhouse.Parameters{
 		"database": db,
+	}))
+}
+
+func tableCtx(ctx context.Context, db, table string) context.Context {
+	return clickhouse.Context(ctx, clickhouse.WithParameters(clickhouse.Parameters{
+		"database": db,
+		"table":    table,
 	}))
 }
