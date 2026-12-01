@@ -519,6 +519,83 @@ var _ = Describe("Multi-cluster Keeper", func() {
 		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonClusterReady))
 	})
+
+	It("should require strict Raft majority (N/2 followers) for even-sized multi-cluster ensembles", func() {
+		_, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		rec.revs = controller.RevisionState{
+			ConfigurationRevision: rec.Cluster.Status.ConfigurationRevision,
+			RestartConfigRevision: rec.Cluster.Status.ConfigurationRevision,
+			StatefulSetRevision:   rec.Cluster.Status.StatefulSetRevision,
+		}
+
+		By("requiring 1 follower for a 2-node ensemble (1 local + 1 external)")
+
+		rec.Cluster.Spec.Replicas = new(int32(1))
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 1, Host: "keeper-1.dc2"},
+		}
+		rec.ReplicaState = map[v1.KeeperReplicaID]replicaState{
+			0: {
+				Status: serverStatus{ServerState: ModeLeader, Followers: 0, Version: "25.8.2.1"},
+				ReplicaState: controller.ReplicaState{
+					ReplicaResources: controller.ReplicaResources{
+						STS: readySTS(rec.Cluster, 0, rec.revs.StatefulSetRevision),
+						CFG: readyCFG(rec.Cluster, 0),
+					},
+				},
+			},
+		}
+
+		rec.evaluateReplicaConditions()
+		readyCond := meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonNotEnoughFollowers))
+
+		leader := rec.ReplicaState[0]
+		leader.Status.Followers = 1
+		rec.ReplicaState[0] = leader
+
+		rec.evaluateReplicaConditions()
+		readyCond = meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+
+		By("requiring 2 followers for a 4-node ensemble (2 local + 2 external)")
+
+		rec.Cluster.Spec.Replicas = new(int32(2))
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 2, Host: "keeper-2.dc2"},
+			{ID: 3, Host: "keeper-3.dc2"},
+		}
+		rec.ReplicaState[0] = replicaState{
+			Status: serverStatus{ServerState: ModeLeader, Followers: 1, Version: "25.8.2.1"},
+			STS:    readySTS(rec.Cluster, 0, rec.revs.StatefulSetRevision),
+			CFG:    readyCFG(rec.Cluster, 0),
+		}
+		rec.ReplicaState[1] = replicaState{
+			Status: serverStatus{ServerState: ModeFollower, Version: "25.8.2.1"},
+			STS:    readySTS(rec.Cluster, 1, rec.revs.StatefulSetRevision),
+			CFG:    readyCFG(rec.Cluster, 1),
+		}
+
+		rec.evaluateReplicaConditions()
+		readyCond = meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonNotEnoughFollowers))
+
+		leader = rec.ReplicaState[0]
+		leader.Status.Followers = 2
+		rec.ReplicaState[0] = leader
+
+		rec.evaluateReplicaConditions()
+		readyCond = meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+	})
 })
 
 func mustGet[T client.Object](ctx context.Context, c client.Client, key types.NamespacedName) T {

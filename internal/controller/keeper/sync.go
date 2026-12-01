@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -686,7 +685,8 @@ func (r *keeperReconciler) evaluateReplicaConditions() {
 		}
 
 	case len(r.Cluster.Spec.ExternalPeers) > 0:
-		requiredFollowersForQuorum := int(math.Ceil(float64(totalReplicas)/2)) - 1
+		// Raft strict majority is totalReplicas/2 + 1, so excluding the leader quorum requires totalReplicas/2 followers.
+		requiredFollowersForQuorum := totalReplicas / 2
 
 		switch {
 		case len(replicasByMode[ModeStandalone]) > 0:
@@ -734,7 +734,7 @@ func (r *keeperReconciler) evaluateReplicaConditions() {
 		}
 
 	default:
-		requiredFollowersForQuorum := int(math.Ceil(float64(exists)/2)) - 1
+		requiredFollowersForQuorum := exists / 2
 
 		switch {
 		case len(replicasByMode[ModeStandalone]) > 0:
