@@ -155,7 +155,7 @@ var _ = Describe("commander", Ordered, Label("integration"), func() {
 
 		chPort := strconv.FormatInt(PortNative, 10) + "/tcp"
 		chHTTPPort := strconv.FormatInt(PortHTTP, 10) + "/tcp"
-		hostTargets := map[string]string{}
+		addrs := map[v1.ClickHouseReplicaID]string{}
 		cluster := v1.ClickHouseCluster{
 			Name:      "test",
 			Namespace: "default",
@@ -197,7 +197,7 @@ var _ = Describe("commander", Ordered, Label("integration"), func() {
 			port, err := ctr.MappedPort(ctx, chPort)
 			Expect(err).NotTo(HaveOccurred())
 
-			hostTargets[cluster.InternalHostnameByID(v1.ClickHouseReplicaID{Index: i})] = net.JoinHostPort(host, port.Port())
+			addrs[v1.ClickHouseReplicaID{Index: i}] = net.JoinHostPort(host, port.Port())
 
 			return ctr
 		}
@@ -219,23 +219,18 @@ var _ = Describe("commander", Ordered, Label("integration"), func() {
 		logf.SetLogger(zapr.NewLogger(zapLogger))
 		logger := controllerutil.NewLogger(zapLogger)
 
-		dialer := func(ctx context.Context, addr string) (net.Conn, error) {
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("split addr %q: %w", addr, err)
-			}
-
-			target, ok := hostTargets[host]
+		resolver := func(id v1.ClickHouseReplicaID) (string, error) {
+			addr, ok := addrs[id]
 			if !ok {
-				return nil, fmt.Errorf("no test container for host %q", host)
+				return "", fmt.Errorf("no test container for replica %s", id)
 			}
 
-			return (&net.Dialer{}).DialContext(ctx, "tcp", target)
+			return addr, nil
 		}
 
 		secret := &corev1.Secret{Data: map[string][]byte{SecretKeyManagementPassword: []byte(testPassword)}}
 		cache = newConnCache()
-		cmd = newCommander(logger, &cluster, secret, dialer, cache)
+		cmd = newCommander(logger, &cluster, secret, nil, resolver, cache)
 
 		DeferCleanup(func() {
 			cache.Close(logger)
@@ -335,6 +330,59 @@ var _ = Describe("commander", Ordered, Label("integration"), func() {
 		}
 	})
 
+	It("takes the database list from the source replicas only", func(ctx context.Context) {
+		source := v1.ClickHouseReplicaID{ShardID: 0, Index: 0}
+		stale := v1.ClickHouseReplicaID{ShardID: 0, Index: 1}
+
+		By("leaving a database on a replica that is not a source")
+
+		connStale, err := cmd.getConn(stale)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(connStale.Exec(ctx, "CREATE DATABASE orphan ENGINE=Replicated('/clickhouse/databases/orphan', '{shard}', '{replica}')")).To(Succeed())
+
+		DeferCleanup(func(ctx context.Context) {
+			Expect(connStale.Exec(ctx, "DROP DATABASE orphan SYNC")).To(Succeed())
+		})
+
+		all := slices.Collect(cmd.cluster.ReplicaIDs())
+		Expect(cmd.SyncDatabases(ctx, cmd.log, []v1.ClickHouseReplicaID{source}, all)).To(HaveLen(len(all)))
+
+		for _, id := range all {
+			dbs, err := cmd.Databases(ctx, id)
+			Expect(err).NotTo(HaveOccurred())
+
+			if id == stale {
+				Expect(dbs).To(HaveKey("orphan"), "a target keeps databases the sources do not have")
+			} else {
+				Expect(dbs).NotTo(HaveKey("orphan"), "a database only a non-source replica has must not be propagated")
+			}
+		}
+	})
+
+	It("reports no target synced while a source cannot be listed", func(ctx context.Context) {
+		source := v1.ClickHouseReplicaID{ShardID: 0, Index: 0}
+		unlisted := v1.ClickHouseReplicaID{ShardID: 0, Index: testReplicas}
+		target := v1.ClickHouseReplicaID{ShardID: 0, Index: 1}
+
+		conn0, err := cmd.getConn(source)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conn0.Exec(ctx, "CREATE DATABASE partial ENGINE=Replicated('/clickhouse/databases/partial', '{shard}', '{replica}')")).To(Succeed())
+
+		DeferCleanup(func(ctx context.Context) {
+			for _, id := range []v1.ClickHouseReplicaID{source, target} {
+				conn, err := cmd.getConn(id)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(conn.Exec(ctx, "DROP DATABASE IF EXISTS partial SYNC")).To(Succeed())
+			}
+		})
+
+		Expect(cmd.SyncDatabases(ctx, cmd.log, []v1.ClickHouseReplicaID{source, unlisted}, []v1.ClickHouseReplicaID{target})).To(BeEmpty())
+
+		dbs, err := cmd.Databases(ctx, target)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dbs).To(HaveKey("partial"), "databases of the listed sources are still created")
+	})
+
 	It("recovers a replica whose Keeper metadata outlived its volume", func(ctx context.Context) {
 		id0 := v1.ClickHouseReplicaID{ShardID: 0, Index: 0}
 		victim := v1.ClickHouseReplicaID{ShardID: 0, Index: 1}
@@ -368,9 +416,10 @@ var _ = Describe("commander", Ordered, Label("integration"), func() {
 		By("letting database sync rebuild it, which has to drop the stale metadata first")
 
 		all := slices.Collect(cmd.cluster.ReplicaIDs())
-		Eventually(func() bool {
-			return cmd.SyncDatabases(ctx, cmd.log, all)
-		}, "3m", "5s").Should(BeTrue())
+		sources := slices.DeleteFunc(slices.Clone(all), func(id v1.ClickHouseReplicaID) bool { return id == victim })
+		Eventually(func() map[v1.ClickHouseReplicaID]bool {
+			return cmd.SyncDatabases(ctx, cmd.log, sources, all)
+		}, "3m", "5s").Should(HaveLen(len(all)))
 
 		dbs, err := cmd.Databases(ctx, victim)
 		Expect(err).NotTo(HaveOccurred())
@@ -684,7 +733,7 @@ var _ = Describe("connCache", func() {
 		fresh := cache.Get(key, "hash-b", log)
 		Expect(fresh).NotTo(BeIdenticalTo(stale))
 
-		_, err := stale.Conn(v1.ClickHouseReplicaID{}, func() (clickhouse.Conn, error) {
+		_, err := stale.Conn(v1.ClickHouseReplicaID{}, "10.0.0.1:9001", func() (clickhouse.Conn, error) {
 			Fail("a closed entry must not dial")
 			return nil, nil
 		})

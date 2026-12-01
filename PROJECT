@@ -41,6 +41,20 @@ resources:
 - api:
     crdVersion: v1
     namespaced: true
+  domain: clickhouse.com
+  kind: KeeperCluster
+  path: github.com/ClickHouse/clickhouse-operator/api/v1alpha2
+  version: v1alpha2
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: clickhouse.com
+  kind: ClickHouseCluster
+  path: github.com/ClickHouse/clickhouse-operator/api/v1alpha2
+  version: v1alpha2
+- api:
+    crdVersion: v1
+    namespaced: true
   controller: true
   domain: clickhouse.com
   kind: ClickHouseBackup

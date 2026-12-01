@@ -65,8 +65,6 @@ func (cc *ClusterController) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, nil
 		}
 
-		cc.Logger.Error(err, "failed to Get keeper cluster")
-
 		return ctrl.Result{}, fmt.Errorf("get KeeperCluster %s: %w", req.String(), err)
 	}
 
@@ -238,20 +236,37 @@ func listClusters(mgr ctrl.Manager) func(ctx context.Context) ([]*v1.KeeperClust
 
 // observeDigest summarizes the externally observable quorum state of the cluster.
 func (cc *ClusterController) observeDigest(ctx context.Context, cluster *v1.KeeperCluster) string {
+	var pods corev1.PodList
+	if err := cc.List(ctx, &pods, controllerutil.AppRequirements(cluster.Namespace, cluster.SpecificName())); err != nil {
+		return "pods-unavailable"
+	}
+
+	podIPs := map[v1.KeeperReplicaID]string{}
+	for _, pod := range pods.Items {
+		if !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+
+		if id, err := v1.KeeperReplicaIDFromLabels(pod.Labels); err == nil {
+			podIPs[id] = pod.Status.PodIP
+		}
+	}
+
 	ids := make([]v1.KeeperReplicaID, 0, cluster.Replicas())
 	for i := range cluster.Replicas() {
 		ids = append(ids, v1.KeeperReplicaID(i))
 	}
 
-	states := controllerutil.ExecuteParallel(ids, func(id v1.KeeperReplicaID) (v1.KeeperReplicaID, string, error) {
-		probeCtx, cancel := context.WithTimeout(ctx, chctrl.LoadReplicaStateTimeout)
-		defer cancel()
+	states := controllerutil.ExecuteParallel(ctx, ids, func(ctx context.Context, id v1.KeeperReplicaID) (string, error) {
+		if podIPs[id] == "" {
+			return "unreachable", nil
+		}
 
-		status := getServerStatus(probeCtx, cc.Logger.With("replica_id", id), cc.Dialer,
-			cluster.HostnameByID(id), cluster.Spec.Settings.TLS.Required)
+		status := getServerStatus(ctx, cc.Logger.With("replica_id", id), cc.Dialer,
+			podIPs[id], cluster.Spec.Settings.TLS.Required)
 
-		return id, cmp.Or(status.ServerState, "unreachable"), nil
-	})
+		return cmp.Or(status.ServerState, "unreachable"), nil
+	}, controllerutil.WithTaskTimeout(chctrl.LoadReplicaStateTimeout))
 
 	var sb strings.Builder
 	for _, id := range ids {

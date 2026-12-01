@@ -12,6 +12,9 @@ import (
 	util "github.com/ClickHouse/clickhouse-operator/internal/controllerutil"
 )
 
+// ErrNotReplicaResource reports labels of a resource that does not belong to a single replica.
+var ErrNotReplicaResource = errors.New("not a per-replica resource")
+
 // ContainerImage defines a container image with repository, tag or hash.
 type ContainerImage struct {
 	// Container image registry name
@@ -39,6 +42,24 @@ func (c *ContainerImage) String() string {
 	}
 
 	return c.Repository
+}
+
+// ImageVersionEntry maps a ClickHouse server container image to the ClickHouse version it contains.
+// +kubebuilder:validation:XValidation:rule="self.image.contains('@') || (self.image.matches(':[^/]+$') && !self.image.endsWith(':latest') && (!self.image.matches(':[0-9][^/]*$') || self.image.matches(':[0-9]+[.][0-9]+[^/]*$')))",message="image must be pinned by a digest or by a tag other than 'latest'; a numeric tag must start with major.minor (e.g. 25.8)"
+type ImageVersionEntry struct {
+	// Image is the full image reference, compared by exact string match with the ClickHouse server container image
+	// (e.g. "docker.io/clickhouse/clickhouse-server:25.8.2.29").
+	// Must be pinned by a digest or by a tag other than `latest`; a tag starting with a digit must start with
+	// major.minor (e.g. "25.8", "25.8.2.29", "25.8-alpine"), so major-only tags like "25" are rejected.
+	// Tags are checked by naming heuristics only and can still be moved by the registry:
+	// a digest ("repo@sha256:...") is the only reference that is guaranteed to be immutable.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Image string `json:"image"`
+
+	// Version is the ClickHouse version contained in the image (e.g. "25.8.2.29").
+	// +kubebuilder:validation:Pattern=`^\d+\.\d+(\.\d+){0,2}$`
+	Version string `json:"version"`
 }
 
 // LoggerConfig defines server logging configuration.
@@ -173,7 +194,7 @@ type PodTemplateSpec struct {
 	// The grace period is the duration in seconds after the processes running in the pod are sent
 	// a termination signal and the time when the processes are forcibly halted with a kill signal.
 	// Set this value longer than the expected cleanup time for your process.
-	// Defaults to 30 seconds.
+	// Defaults to 90 seconds for ClickHouse and k8s default for Keeper.
 	// +optional
 	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
 
@@ -465,7 +486,10 @@ type DefaultPasswordSelector struct {
 	// Select password value from a Secret key
 	// +optional
 	Secret *SecretKeySelector `json:"secret,omitempty"`
-	// Select password value from a ConfigMap key
+	// Select password value from a ConfigMap key.
+	//
+	// Deprecated: ConfigMaps are not suitable for credentials; use secret instead. Removed in v1alpha2.
+	//
 	// +optional
 	ConfigMap *ConfigMapKeySelector `json:"configMap,omitempty"`
 }

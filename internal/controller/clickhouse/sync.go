@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"maps"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -119,7 +120,8 @@ type clickhouseReconciler struct {
 	reachableReplicas []v1.ClickHouseReplicaID
 	readyReplicas     []v1.ClickHouseReplicaID
 	revs              chctrl.RevisionState
-	unsyncedShards    map[int32]bool // Populated by reconcileDatabaseSync, consumed by reconcileCleanUp.
+	schemaSync        schemaSyncResult // Populated and consumed by the schema sync steps, see schemasync.go.
+	unsyncedShards    map[int32]bool   // Populated by reconcileReplicaReadiness and reconcilePreScaleDownSync, consumed by reconcileCleanUp.
 }
 
 var clickhouseConditionTypes = []v1.ConditionType{
@@ -143,7 +145,7 @@ func (r *clickhouseReconciler) stateConditionTypes() []v1.ConditionType {
 }
 
 func (r *clickhouseReconciler) sync(ctx context.Context, log ctrlutil.Logger) (ctrl.Result, error) {
-	log.Info("Enter ClickHouse Reconcile", "spec", r.Cluster.Spec, "status", r.Cluster.Status)
+	log.Debug("Enter ClickHouse Reconcile", "spec", r.Cluster.Spec, "status", r.Cluster.Status)
 
 	if ctrlutil.PauseRequested(r.Cluster, log) {
 		r.SetUnknownConditions(v1.ConditionReasonReconciliationPaused, "Reconciliation is paused", r.stateConditionTypes())
@@ -179,8 +181,12 @@ func (r *clickhouseReconciler) sync(ctx context.Context, log ctrlutil.Logger) (c
 
 	steps = append(steps,
 		chctrl.ReconcileStep{Name: "ReplicaResources", Fn: r.reconcileReplicaResources},
-		chctrl.ReconcileStep{Name: "DatabaseSync", Fn: r.reconcileDatabaseSync},
+		chctrl.ReconcileStep{Name: "SchemaSync", Fn: r.reconcileSchemaSync},
+		chctrl.ReconcileStep{Name: "ReplicaReadiness", Fn: r.reconcileReplicaReadiness},
+		chctrl.ReconcileStep{Name: "PreScaleDownSync", Fn: r.reconcilePreScaleDownSync},
 		chctrl.ReconcileStep{Name: "CleanUp", Fn: r.reconcileCleanUp},
+		chctrl.ReconcileStep{Name: "ReplicaMetadataCleanup", Fn: r.reconcileReplicaMetadataCleanup},
+		chctrl.ReconcileStep{Name: "SyncCondition", Fn: r.reconcileSyncCondition, Always: true},
 	)
 
 	if r.EnablePDB {
@@ -191,8 +197,6 @@ func (r *clickhouseReconciler) sync(ctx context.Context, log ctrlutil.Logger) (c
 
 	result, err := chctrl.RunSteps(ctx, log, steps)
 	if err != nil {
-		log.Error(err, "unexpected error, setting conditions to unknown and rescheduling reconciliation to try again")
-
 		r.SetCondition(metav1.Condition{
 			Type:    v1.ConditionTypeReconcileSucceeded,
 			Status:  metav1.ConditionFalse,
@@ -215,7 +219,7 @@ func (r *clickhouseReconciler) sync(ctx context.Context, log ctrlutil.Logger) (c
 		Reason:  v1.ConditionReasonReconcileFinished,
 		Message: "Reconcile succeeded",
 	})
-	log.Info("reconciliation loop end", "result", result)
+	log.Debug("reconciliation loop end", "result", result)
 
 	if err := r.UpsertStatus(ctx, log); err != nil {
 		return ctrl.Result{}, fmt.Errorf("update status after reconciliation: %w", err)
@@ -266,12 +270,12 @@ func (r *clickhouseReconciler) reconcilePodDisruptionBudget(ctx context.Context,
 		for _, pdb := range disruptionBudgets.Items {
 			shardID, err := strconv.Atoi(pdb.Labels[ctrlutil.LabelClickHouseShardID])
 			if err != nil {
-				log.Warn("failed to get shard ID from PodDisruptionBudget labels", "pdb", pdb.Name, "error", err)
+				log.Warn("failed to get shard ID from PodDisruptionBudget labels", "poddisruptionbudget", pdb.Name, "error", err)
 				continue
 			}
 
 			if !pdbEnabled || shardID >= int(r.Cluster.Shards()) {
-				log.Info("removing PodDisruptionBudget", "pdb", pdb.Name)
+				log.Info("removing PodDisruptionBudget", "poddisruptionbudget", pdb.Name)
 
 				if err := r.Delete(ctx, &pdb, v1.EventActionReconciling); err != nil {
 					return chctrl.StepResult{}, fmt.Errorf("remove shard %d: %w", shardID, err)
@@ -299,7 +303,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 
 		secretExists = false
 	} else {
-		r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.connCache)
+		r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
 	}
 
 	if !r.versionProbe.Completed() {
@@ -331,7 +335,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 	}
 
 	// Create or recreate commander with new credentials
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.connCache)
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
 
 	if !secretExists {
 		log.Info("cluster secret not found, creating", "secret", r.Cluster.SecretName())
@@ -383,7 +387,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		}
 
 		fail(v1.ClickHouseConditionReasonExternalSecretNotFound, v1.EventReasonExternalSecretNotFound, msg)
-		log.Info(msg)
+		log.Warn(msg)
 
 		return chctrl.StepBlocked(chctrl.RequeueOnRefreshTimeout), nil
 	}
@@ -392,7 +396,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		r.secret.Data = make(map[string][]byte)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.connCache)
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
 
 	if !r.versionProbe.Completed() {
 		log.Info("version probe is not completed yet, skipping external secret validation")
@@ -445,7 +449,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		return chctrl.StepResult{}, fmt.Errorf("fill external secret %q: %w", r.Cluster.SecretName(), err)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.connCache)
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
 
 	r.SetCondition(metav1.Condition{
 		Type:   v1.ClickHouseConditionTypeExternalSecretValid,
@@ -462,9 +466,9 @@ func (r *clickhouseReconciler) reconcileVersionProbe(ctx context.Context, log ct
 		Annotations:       r.Cluster.Spec.Annotations,
 		PodTemplate:       r.Cluster.Spec.PodTemplate,
 		ContainerTemplate: r.Cluster.Spec.ContainerTemplate,
-		VersionProbe:      r.Cluster.Spec.VersionProbeTemplate,
+		VersionProbe:      r.Cluster.Spec.VersionProbeTemplate, //nolint:staticcheck // deprecated, still used by v1alpha1
 		CachedVersion:     r.Cluster.Status.Version,
-		CachedRevision:    r.Cluster.Status.VersionProbeRevision,
+		CachedRevision:    r.Cluster.Status.VersionProbeRevision, //nolint:staticcheck // deprecated, still used by v1alpha1
 	})
 	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("run version probe: %w", err)
@@ -473,7 +477,7 @@ func (r *clickhouseReconciler) reconcileVersionProbe(ctx context.Context, log ct
 	r.versionProbe = probeResult
 	if probeResult.Completed() {
 		r.Cluster.Status.Version = probeResult.Version
-		r.Cluster.Status.VersionProbeRevision = probeResult.Revision
+		r.Cluster.Status.VersionProbeRevision = probeResult.Revision //nolint:staticcheck // deprecated, still used by v1alpha1
 	} else {
 		reason := v1.ConditionReasonVersionPending
 		message := "Version probe has not completed yet"
@@ -503,82 +507,66 @@ func (r *clickhouseReconciler) reconcileVersionProbe(ctx context.Context, log ct
 }
 
 func (r *clickhouseReconciler) reconcileActiveReplicaStatus(ctx context.Context, log ctrlutil.Logger) (chctrl.StepResult, error) {
-	listOpts := ctrlutil.AppRequirements(r.Cluster.Namespace, r.Cluster.SpecificName())
-
-	var statefulSets appsv1.StatefulSetList
-	if err := r.GetClient().List(ctx, &statefulSets, listOpts); err != nil {
+	statefulSets, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *appsv1.StatefulSet, *appsv1.StatefulSetList](ctx, log, v1.ClickHouseIDFromLabels)
+	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("list StatefulSets: %w", err)
 	}
 
-	configMaps, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *corev1.ConfigMap, *corev1.ConfigMapList](ctx, v1.ClickHouseIDFromLabels)
+	configMaps, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *corev1.ConfigMap, *corev1.ConfigMapList](ctx, log, v1.ClickHouseIDFromLabels)
 	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("list replicas ConfigMaps: %w", err)
 	}
 
-	execResults := ctrlutil.ExecuteParallel(statefulSets.Items, func(sts appsv1.StatefulSet) (v1.ClickHouseReplicaID, replicaState, error) {
-		id, err := v1.ClickHouseIDFromLabels(sts.Labels)
-		if err != nil {
-			log.Error(err, "get replica ID from StatefulSet labels", "statefulset", sts.Name)
-			return v1.ClickHouseReplicaID{}, replicaState{}, fmt.Errorf("get replica ID from StatefulSet labels: %w", err)
-		}
+	pods, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *corev1.Pod, *corev1.PodList](ctx, log, v1.ClickHouseIDFromLabels)
+	if err != nil {
+		return chctrl.StepResult{}, fmt.Errorf("list replicas Pods: %w", err)
+	}
 
-		pod, err := chctrl.GetReplicaPod(ctx, log, r.GetClient(), &sts)
-		if err != nil {
-			return id, replicaState{}, fmt.Errorf("get replica pod: %w", err)
-		}
-
-		startupErr := chctrl.PodStartupError(pod)
-
-		var (
-			probe     replicaProbe
-			reloadErr error
-		)
-
-		if startupErr == nil && chctrl.ContainerRunning(pod, ContainerName) && r.commander != nil {
-			ctx, cancel := context.WithTimeout(ctx, chctrl.LoadReplicaStateTimeout)
-			defer cancel()
-
-			probe, err = r.commander.Probe(ctx, id)
-			if err != nil {
-				log.Debug("failed to probe replica", "replica_id", id, "error", err)
-			} else if cfg, ok := configMaps[id]; ok && !probe.Reloaded(cfg.Annotations[ctrlutil.AnnotationReloadableConfigHash]) {
-				if reloadErr = r.commander.ReloadConfig(ctx, id); reloadErr != nil {
-					log.Debug("replica config reload failed", "replica_id", id, "error", reloadErr)
-				} else if probe, err = r.commander.Probe(ctx, id); err != nil {
-					log.Debug("failed to re-probe replica after reload", "replica_id", id, "error", err)
-				}
-			}
-		}
-
-		pvcs, pvcErr := r.GetReplicaPVCs(ctx, &sts)
+	for id, sts := range statefulSets {
+		pvcs, pvcErr := r.GetReplicaPVCs(ctx, sts)
 		if pvcErr != nil {
 			log.Error(pvcErr, "failed to get PVCs for replica", "replica_id", id)
 		}
 
 		log.Debug("load replica state done", "replica_id", id, "statefulset", sts.Name)
 
-		return id, replicaState{
-			ReloadError:  reloadErr,
-			replicaProbe: probe,
-			STS:          &sts,
+		r.ReplicaState[id] = replicaState{
+			STS:          sts,
 			CFG:          configMaps[id],
 			PVCs:         pvcs,
-			Pod:          pod,
-			StartupError: startupErr,
-		}, nil
-	})
+			Pod:          pods[id],
+			StartupError: chctrl.PodStartupError(pods[id]),
+		}
+	}
 
-	for id, res := range execResults {
+	probeResults := ctrlutil.ExecuteParallel(ctx, slices.Collect(maps.Keys(r.ReplicaState)), func(ctx context.Context, id v1.ClickHouseReplicaID) (replicaState, error) {
+		state := r.ReplicaState[id]
+		if state.StartupError != nil || !chctrl.ContainerRunning(state.Pod, ContainerName) || r.commander == nil {
+			return state, nil
+		}
+
+		var err error
+
+		state.replicaProbe, err = r.commander.Probe(ctx, id)
+		if err != nil {
+			log.Debug("failed to probe replica", "replica_id", id, "error", err)
+		} else if state.CFG != nil && !state.Reloaded(state.CFG.Annotations[ctrlutil.AnnotationReloadableConfigHash]) {
+			if state.ReloadError = r.commander.ReloadConfig(ctx, id); state.ReloadError != nil {
+				log.Debug("replica config reload failed", "replica_id", id, "error", state.ReloadError)
+			} else if state.replicaProbe, err = r.commander.Probe(ctx, id); err != nil {
+				log.Debug("failed to re-probe replica after reload", "replica_id", id, "error", err)
+			}
+		}
+
+		return state, nil
+	}, ctrlutil.WithTaskTimeout(chctrl.LoadReplicaStateTimeout))
+
+	for id, res := range probeResults {
 		if res.Err != nil {
-			return chctrl.StepResult{}, fmt.Errorf("load replica state %s: %w", id, res.Err)
+			return chctrl.StepResult{}, fmt.Errorf("probe replica %s: %w", id, res.Err)
 		}
 
-		if _, ok := r.ReplicaState[id]; !ok {
-			r.ReplicaState[id] = res.Result
-		} else {
-			log.Debug(fmt.Sprintf("multiple StatefulSets for single replica %s, %s",
-				r.ReplicaState[id].STS.Name, res.Result.STS.Name), "replica_id", id)
-		}
+		r.ReplicaState[id] = res.Result
 	}
 
 	r.evaluateReplicaConditions()
@@ -599,18 +587,15 @@ func (r *clickhouseReconciler) reconcileWarnings(ctx context.Context, log ctrlut
 
 	ids := slices.Collect(maps.Keys(r.ReplicaState))
 
-	results := ctrlutil.ExecuteParallel(ids, func(id v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, struct{}, error) {
+	results := ctrlutil.ExecuteParallel(ctx, ids, func(ctx context.Context, id v1.ClickHouseReplicaID) (struct{}, error) {
 		replica := r.ReplicaState[id]
 		if !replica.Queryable() {
-			return id, struct{}{}, nil
+			return struct{}{}, nil
 		}
-
-		ctx, cancel := context.WithTimeout(ctx, chctrl.LoadReplicaStateTimeout)
-		defer cancel()
 
 		warnings, err := r.commander.Warnings(ctx, id)
 		if err != nil {
-			return id, struct{}{}, fmt.Errorf("fetch warnings from replica %s: %w", id, err)
+			return struct{}{}, fmt.Errorf("fetch warnings from replica %s: %w", id, err)
 		}
 
 		log.Debug("system.warnings fetched", "replica_id", id, "count", len(warnings))
@@ -621,8 +606,8 @@ func (r *clickhouseReconciler) reconcileWarnings(ctx context.Context, log ctrlut
 				"Replica %s: %s", r.Cluster.HostnameByID(id), warning)
 		}
 
-		return id, struct{}{}, nil
-	})
+		return struct{}{}, nil
+	}, ctrlutil.WithTaskTimeout(chctrl.LoadReplicaStateTimeout))
 
 	for id, res := range results {
 		if res.Err != nil {
@@ -648,7 +633,7 @@ func (r *clickhouseReconciler) reconcileClusterRevisions(ctx context.Context, lo
 		keeperNamespacedName := r.Cluster.KeeperClusterNamespacedName()
 		if err := r.GetClient().Get(ctx, keeperNamespacedName, &r.keeper); err != nil {
 			if k8serrors.IsNotFound(err) {
-				log.Debug("keeper cluster not found, waiting", "keeper", keeperNamespacedName.String())
+				log.Warn("keeper cluster not found, waiting", "keepercluster", keeperNamespacedName.String())
 
 				return chctrl.StepBlocked(chctrl.RequeueOnRefreshTimeout), nil
 			}
@@ -793,13 +778,13 @@ func (r *clickhouseReconciler) reconcileReplicaResources(ctx context.Context, lo
 			}
 		}
 
-		log.Info(fmt.Sprintf("updating chosen replica %v with priority %s: %v", chosenReplica, highestStage.String(), replicasInStatus))
+		log.Info("updating chosen replica", "replica_id", chosenReplica, "replicas", replicasInStatus, "priority", highestStage.String())
 
 		requeueAfter = chctrl.RequeueProbePoll
 		replicasInStatus = []v1.ClickHouseReplicaID{chosenReplica}
 
 	case chctrl.StageNotExists, chctrl.StageError:
-		log.Info(fmt.Sprintf("updating replicas with priority %s: %v", highestStage.String(), replicasInStatus))
+		log.Info("updating replicas", "replicas", replicasInStatus, "priority", highestStage.String())
 	}
 
 	for _, id := range replicasInStatus {
@@ -818,302 +803,6 @@ func (r *clickhouseReconciler) reconcileReplicaResources(ctx context.Context, lo
 	return chctrl.StepRequeue(requeueAfter), nil
 }
 
-func (r *clickhouseReconciler) reconcileDatabaseSync(ctx context.Context, log ctrlutil.Logger) (chctrl.StepResult, error) {
-	if !r.Cluster.Spec.Settings.DatabaseSyncEnabled() {
-		log.Debug("database sync is disabled, skipping")
-
-		ids := make([]v1.ClickHouseReplicaID, 0, len(r.ReplicaState))
-		for id := range r.ReplicaState {
-			if id.ShardID < r.Cluster.Shards() && id.Index < r.Cluster.Replicas() {
-				ids = append(ids, id)
-			}
-		}
-
-		result := chctrl.StepContinue()
-		if !r.initializeReplicas(ctx, log, ids) {
-			result = chctrl.StepRequeue(chctrl.RequeueProbePoll)
-		}
-
-		r.SetCondition(metav1.Condition{
-			Type:    v1.ClickHouseConditionTypeSchemaInSync,
-			Status:  metav1.ConditionTrue,
-			Reason:  v1.ClickHouseConditionSchemaSyncDisabled,
-			Message: "Database schema sync is disabled",
-		})
-
-		return result, nil
-	}
-
-	if r.commander == nil {
-		log.Debug("commander is not ready, skipping")
-		return chctrl.StepContinue(), nil
-	}
-
-	var (
-		allReplicasReachable            = len(r.reachableReplicas) == len(r.ReplicaState)
-		allDatabasesSynced              = allReplicasReachable
-		allReplicasInitialized          = allReplicasReachable
-		staleReplicasCleanedUp          = true
-		nonReplicatedDefaultDatabaseIDs []string
-		initializationCandidates        []v1.ClickHouseReplicaID
-	)
-
-	desiredReplicas := make([]v1.ClickHouseReplicaID, 0, len(r.reachableReplicas))
-	for _, id := range r.reachableReplicas {
-		if id.ShardID < r.Cluster.Shards() && id.Index < r.Cluster.Replicas() {
-			desiredReplicas = append(desiredReplicas, id)
-		}
-	}
-
-	defaultDBRes := ctrlutil.ExecuteParallel(desiredReplicas, func(id v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, bool, error) {
-		if r.ReplicaState[id].Initialized() {
-			return id, true, nil
-		}
-
-		opCtx, cancel := context.WithTimeout(ctx, databaseOpsTimeout)
-		defer cancel()
-
-		replicated, err := r.commander.EnsureReplicaDefaultDatabaseEngine(opCtx, log, id)
-
-		return id, replicated, err
-	})
-	for id, res := range defaultDBRes {
-		if res.Err != nil {
-			log.Info("failed to recreate default database as Replicated", "replica_id", id, "error", res.Err)
-
-			allReplicasInitialized = false
-
-			continue
-		}
-
-		if !res.Result {
-			nonReplicatedDefaultDatabaseIDs = append(nonReplicatedDefaultDatabaseIDs, id.String())
-		}
-
-		initializationCandidates = append(initializationCandidates, id)
-	}
-
-	schemaSynced := true
-
-	if len(r.reachableReplicas) >= 2 {
-		syncCtx, cancel := context.WithTimeout(ctx, databaseSyncTimeout)
-		if !r.commander.SyncDatabases(syncCtx, log, r.reachableReplicas) {
-			schemaSynced = false
-			allDatabasesSynced = false
-		}
-
-		cancel()
-	} else {
-		log.Info("no replicas to replicate schema, skipping")
-	}
-
-	if schemaSynced && !r.initializeReplicas(ctx, log, initializationCandidates) {
-		allReplicasInitialized = false
-	}
-
-	drainingShards := r.unloadRemovedReplicas(ctx, log)
-	runningReplicas := r.syncShardsPendingRemoval(ctx, log, drainingShards)
-
-	if len(r.reachableReplicas) > 0 {
-		cleanupCtx, cancel := context.WithTimeout(ctx, databaseOpsTimeout)
-		if err := r.commander.CleanupDatabaseReplicas(cleanupCtx, log, runningReplicas); err != nil {
-			log.Warn("failed to cleanup database replicas", "error", err)
-
-			staleReplicasCleanedUp = false
-		}
-
-		cancel()
-	}
-
-	switch {
-	case len(nonReplicatedDefaultDatabaseIDs) > 0:
-		slices.Sort(nonReplicatedDefaultDatabaseIDs)
-		r.SetCondition(metav1.Condition{
-			Type:    v1.ClickHouseConditionTypeSchemaInSync,
-			Status:  metav1.ConditionFalse,
-			Reason:  v1.ClickHouseConditionDefaultDatabaseNotReplicated,
-			Message: "Default database is not Replicated on replicas: " + strings.Join(nonReplicatedDefaultDatabaseIDs, ", "),
-		})
-
-		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
-
-	case !allReplicasInitialized || !allDatabasesSynced:
-		r.SetCondition(metav1.Condition{
-			Type:    v1.ClickHouseConditionTypeSchemaInSync,
-			Status:  metav1.ConditionFalse,
-			Reason:  v1.ClickHouseConditionDatabasesNotCreated,
-			Message: "Some databases are not created on all replicas",
-		})
-
-		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
-
-	case !staleReplicasCleanedUp:
-		r.SetCondition(metav1.Condition{
-			Type:    v1.ClickHouseConditionTypeSchemaInSync,
-			Status:  metav1.ConditionFalse,
-			Reason:  v1.ClickHouseConditionReplicasNotCleanedUp,
-			Message: "Some stale replicas are not cleaned up",
-		})
-
-		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
-
-	default:
-		r.SetCondition(metav1.Condition{
-			Type:    v1.ClickHouseConditionTypeSchemaInSync,
-			Status:  metav1.ConditionTrue,
-			Reason:  v1.ClickHouseConditionReplicasInSync,
-			Message: "All replicas are in sync",
-		})
-	}
-
-	if len(drainingShards) > 0 {
-		log.Info("waiting for replicas scheduled for deletion to stop serving client traffic", "shards", slices.Sorted(maps.Keys(drainingShards)))
-
-		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
-	}
-
-	return chctrl.StepContinue(), nil
-}
-
-// initializeReplicas marks the gated replicas as initialized to open client traffic; it reports whether all succeeded.
-func (r *clickhouseReconciler) initializeReplicas(ctx context.Context, log ctrlutil.Logger, ids []v1.ClickHouseReplicaID) bool {
-	res := ctrlutil.ExecuteParallel(ids, func(id v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, struct{}, error) {
-		state := r.ReplicaState[id]
-		if state.Initialized() {
-			return id, struct{}{}, nil
-		}
-
-		if state.Pod == nil {
-			return id, struct{}{}, errors.New("pod does not exist yet")
-		}
-
-		if err := r.UpdatePodCondition(ctx, state.Pod, corev1.PodCondition{
-			Type:               v1.ReplicaInitializedCondition,
-			LastTransitionTime: metav1.Now(),
-			Status:             corev1.ConditionTrue,
-			Reason:             v1.ReplicaInitializedReason,
-			Message:            "Replica initialization completed",
-		}); err != nil {
-			return id, struct{}{}, fmt.Errorf("update Pod status with initialized condition: %w", err)
-		}
-
-		return id, struct{}{}, nil
-	})
-
-	initialized := true
-
-	for id, repl := range res {
-		if repl.Err != nil {
-			log.Info("failed to mark replica initialized", "replica_id", id, "error", repl.Err)
-
-			initialized = false
-		}
-	}
-
-	return initialized
-}
-
-// unloadRemovedReplicas withdraws client traffic from replicas scheduled for deletion, returns the shards whose replicas are still being unpublished.
-func (r *clickhouseReconciler) unloadRemovedReplicas(ctx context.Context, log ctrlutil.Logger) map[int32]bool {
-	drainingShards := map[int32]bool{}
-	replicasToDrain := make([]v1.ClickHouseReplicaID, 0, len(r.ReplicaState))
-	removedReplicas := make([]v1.ClickHouseReplicaID, 0, len(r.ReplicaState))
-
-	for id, state := range r.ReplicaState {
-		if id.ShardID < r.Cluster.Shards() && id.Index < r.Cluster.Replicas() {
-			continue
-		}
-
-		removedReplicas = append(removedReplicas, id)
-
-		if state.Initialized() {
-			replicasToDrain = append(replicasToDrain, id)
-		}
-	}
-
-	if len(removedReplicas) == 0 {
-		return drainingShards
-	}
-
-	drainRes := ctrlutil.ExecuteParallel(replicasToDrain, func(id v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, struct{}, error) {
-		if err := r.UpdatePodCondition(ctx, r.ReplicaState[id].Pod, corev1.PodCondition{
-			Type:               v1.ReplicaInitializedCondition,
-			LastTransitionTime: metav1.Now(),
-			Status:             corev1.ConditionFalse,
-			Reason:             v1.ReplicaDeletionReason,
-			Message:            "Replica is scheduled for deletion",
-		}); err != nil {
-			return id, struct{}{}, fmt.Errorf("update Pod status with deletion condition: %w", err)
-		}
-
-		return id, struct{}{}, nil
-	})
-	for id, res := range drainRes {
-		if res.Err != nil {
-			log.Info("failed to unload client traffic from replica scheduled for deletion", "replica_id", id, "error", res.Err)
-
-			r.unsyncedShards[id.ShardID] = true
-
-			continue
-		}
-
-		drainingShards[id.ShardID] = true
-	}
-
-	return drainingShards
-}
-
-// syncShardsPendingRemoval syncs shards that are about to drop replicas and reports the replicas still running.
-func (r *clickhouseReconciler) syncShardsPendingRemoval(ctx context.Context, log ctrlutil.Logger, drainingShards map[int32]bool) map[v1.ClickHouseReplicaID]struct{} {
-	shardHasReachableReplica := map[int32]bool{}
-	for _, id := range r.reachableReplicas {
-		shardHasReachableReplica[id.ShardID] = true
-	}
-
-	// Sync only shards that are going to drop replicas partially.
-	runningReplicas := map[v1.ClickHouseReplicaID]struct{}{}
-	shardsToSyncSet := map[int32]struct{}{}
-
-	for id := range r.ReplicaState {
-		runningReplicas[id] = struct{}{}
-
-		if id.ShardID < r.Cluster.Shards() && id.Index < r.Cluster.Replicas() {
-			continue
-		}
-
-		switch {
-		case drainingShards[id.ShardID]:
-			log.Debug("replica scheduled for deletion is still serving client traffic, delaying sync", "shard", id.ShardID)
-			r.unsyncedShards[id.ShardID] = true
-		case id.ShardID >= r.Cluster.Shards():
-			// Whole shard removal drops the shard data by design, no surviving replicas to sync.
-		case shardHasReachableReplica[id.ShardID]:
-			shardsToSyncSet[id.ShardID] = struct{}{}
-		default:
-			log.Debug("no reachable replicas in shard, skipping sync", "shard", id.ShardID)
-			r.unsyncedShards[id.ShardID] = true
-		}
-	}
-
-	syncRes := ctrlutil.ExecuteParallel(slices.Collect(maps.Keys(shardsToSyncSet)), func(shardID int32) (int32, struct{}, error) {
-		log.Info("pre scale-down shard sync", "shard_id", shardID)
-
-		syncCtx, cancel := context.WithTimeout(ctx, shardSyncTimeout)
-		defer cancel()
-
-		return shardID, struct{}{}, r.commander.SyncShard(syncCtx, log, shardID)
-	})
-
-	for id, res := range syncRes {
-		if res.Err != nil {
-			log.Info("failed to sync shard", "shard_id", id, "error", res.Err)
-			r.unsyncedShards[id] = true
-		}
-	}
-
-	return runningReplicas
-}
-
 type resourcesWithService struct {
 	chctrl.ReplicaResources
 
@@ -1123,13 +812,13 @@ type resourcesWithService struct {
 func (r *clickhouseReconciler) reconcileCleanUp(ctx context.Context, log ctrlutil.Logger) (chctrl.StepResult, error) {
 	var replicasToRemove = map[v1.ClickHouseReplicaID]resourcesWithService{}
 
-	configMaps, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *corev1.ConfigMap, *corev1.ConfigMapList](ctx, v1.ClickHouseIDFromLabels)
+	configMaps, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *corev1.ConfigMap, *corev1.ConfigMapList](ctx, log, v1.ClickHouseIDFromLabels)
 	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("list replicas ConfigMaps: %w", err)
 	}
 
 	for id, configMap := range configMaps {
-		if id.ShardID < r.Cluster.Shards() && id.Index < r.Cluster.Replicas() {
+		if !r.Cluster.ReplicaObsolete(id) {
 			continue
 		}
 
@@ -1138,13 +827,13 @@ func (r *clickhouseReconciler) reconcileCleanUp(ctx context.Context, log ctrluti
 		}
 	}
 
-	services, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *corev1.Service, *corev1.ServiceList](ctx, v1.ClickHouseIDFromLabels)
+	services, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *corev1.Service, *corev1.ServiceList](ctx, log, v1.ClickHouseIDFromLabels)
 	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("list internal Services: %w", err)
 	}
 
 	for id, service := range services {
-		if id.ShardID < r.Cluster.Shards() && id.Index < r.Cluster.Replicas() {
+		if !r.Cluster.ReplicaObsolete(id) {
 			continue
 		}
 
@@ -1158,13 +847,13 @@ func (r *clickhouseReconciler) reconcileCleanUp(ctx context.Context, log ctrluti
 		}
 	}
 
-	statefulSets, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *appsv1.StatefulSet, *appsv1.StatefulSetList](ctx, v1.ClickHouseIDFromLabels)
+	statefulSets, err := r.ListReplicaResources[v1.ClickHouseReplicaID, *appsv1.StatefulSet, *appsv1.StatefulSetList](ctx, log, v1.ClickHouseIDFromLabels)
 	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("list StatefulSets: %w", err)
 	}
 
 	for id, sts := range statefulSets {
-		if id.ShardID < r.Cluster.Shards() && id.Index < r.Cluster.Replicas() {
+		if !r.Cluster.ReplicaObsolete(id) {
 			continue
 		}
 
@@ -1176,7 +865,7 @@ func (r *clickhouseReconciler) reconcileCleanUp(ctx context.Context, log ctrluti
 	for id, res := range replicasToRemove {
 		inSync := !r.unsyncedShards[id.ShardID]
 
-		// Delete StatefulSets only after the shard unloaded client traffic and synced surviving replicas.
+		// Delete StatefulSets only after the surviving replicas of the shard are synced.
 		if res.STS != nil && !inSync {
 			log.Info("shard sync failed, skipping replica deletion", "replica_id", id)
 			continue
@@ -1235,6 +924,20 @@ func (r *clickhouseReconciler) reconcileNetworkPolicy(ctx context.Context, log c
 	}
 
 	return chctrl.StepContinue(), nil
+}
+
+// replicaAddress resolves replicas by Pod IP: cluster DNS serves stale records for a while after a Pod restart.
+func (r *clickhouseReconciler) replicaAddress(id v1.ClickHouseReplicaID) (string, error) {
+	pod := r.ReplicaState[id].Pod
+	if pod == nil {
+		return "", errors.New("replica pod is not loaded")
+	}
+
+	if pod.Status.PodIP == "" {
+		return "", errors.New("replica pod has no IP")
+	}
+
+	return net.JoinHostPort(pod.Status.PodIP, strconv.FormatInt(int64(PortManagement), 10)), nil
 }
 
 func (r *clickhouseReconciler) evaluateReplicaConditions() {

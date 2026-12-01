@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,7 +47,7 @@ type backupExecutor interface {
 }
 
 // backupExecutorFactory creates the executor for a cluster with the credentials stored in the cluster secret.
-type backupExecutorFactory func(log controllerutil.Logger, cluster *v1.ClickHouseCluster, secret *corev1.Secret) backupExecutor
+type backupExecutorFactory func(ctx context.Context, log controllerutil.Logger, cluster *v1.ClickHouseCluster, secret *corev1.Secret) backupExecutor
 
 // BackupController reconciles ClickHouseBackup and ClickHouseRestore objects.
 // Both are one-shot operations executed by ClickHouse itself: the controller submits
@@ -367,7 +369,7 @@ func (c *BackupController) reconcileOperation(ctx context.Context, log controlle
 		return c.wait(ctx, op, v1.BackupConditionReasonClusterNotReady, "cluster secret is not created yet")
 	}
 
-	executor := c.NewExecutor(log, cluster, secret)
+	executor := c.NewExecutor(ctx, log, cluster, secret)
 
 	if !started {
 		return c.start(ctx, log, op, cluster, executor)
@@ -610,14 +612,33 @@ func redactSecrets(message string, stmt backupStatement) string {
 	return errorSummary(message)
 }
 
+// replicaPodAddress resolves replicas by Pod IP, as the cluster controller does: cluster DNS serves
+// stale records for a while after a Pod restart.
+func replicaPodAddress(ctx context.Context, reader client.Reader, cluster *v1.ClickHouseCluster) replicaResolver {
+	return func(id v1.ClickHouseReplicaID) (string, error) {
+		var pod corev1.Pod
+
+		key := types.NamespacedName{Namespace: cluster.Namespace, Name: cluster.StatefulSetNameByReplicaID(id) + "-0"}
+		if err := reader.Get(ctx, key, &pod); err != nil {
+			return "", fmt.Errorf("get replica pod: %w", err)
+		}
+
+		if pod.Status.PodIP == "" {
+			return "", errors.New("replica pod has no IP")
+		}
+
+		return net.JoinHostPort(pod.Status.PodIP, strconv.FormatInt(int64(PortManagement), 10)), nil
+	}
+}
+
 // setupBackupControllers registers the controllers of the backup resources.
 func setupBackupControllers(mgr ctrl.Manager, deps chctrl.Dependencies, settings chctrl.Settings, cache *connCache) error {
 	backupController := &BackupController{
 		Client:   mgr.GetClient(),
 		Logger:   deps.Logger.Named("backup"),
 		Recorder: mgr.GetEventRecorder("clickhouse-backup-controller"),
-		NewExecutor: func(log controllerutil.Logger, cluster *v1.ClickHouseCluster, secret *corev1.Secret) backupExecutor {
-			return newCommander(log, cluster, secret, deps.Dialer, cache)
+		NewExecutor: func(ctx context.Context, log controllerutil.Logger, cluster *v1.ClickHouseCluster, secret *corev1.Secret) backupExecutor {
+			return newCommander(log, cluster, secret, deps.Dialer, replicaPodAddress(ctx, mgr.GetClient(), cluster), cache)
 		},
 	}
 

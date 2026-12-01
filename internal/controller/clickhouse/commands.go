@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net"
-	"strconv"
+	"maps"
+	"slices"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/google/uuid"
@@ -57,11 +57,15 @@ type databaseDescriptor struct {
 	IsReplicated bool   `ch:"is_replicated"`
 }
 
+// replicaResolver returns the host:port address of the replica management endpoint.
+type replicaResolver func(id v1.ClickHouseReplicaID) (string, error)
+
 type commander struct {
-	log     controllerutil.Logger
-	cluster *v1.ClickHouseCluster
-	auth    clickhouse.Auth
-	dialer  controllerutil.DialContextFunc
+	log      controllerutil.Logger
+	cluster  *v1.ClickHouseCluster
+	auth     clickhouse.Auth
+	dialer   controllerutil.DialContextFunc
+	resolver replicaResolver
 
 	entry *connCacheEntry
 }
@@ -76,10 +80,11 @@ func newObservingCommander(log controllerutil.Logger, cluster *v1.ClickHouseClus
 	}
 
 	return &commander{
-		log:     log.Named("commander"),
-		entry:   entry,
-		cluster: cluster,
-		dialer:  dialer,
+		log:      log.Named("commander"),
+		entry:    entry,
+		cluster:  cluster,
+		dialer:   dialer,
+		resolver: entry.Addr,
 		auth: clickhouse.Auth{
 			Username: OperatorManagementUsername,
 			Password: string(secret.Data[SecretKeyManagementPassword]),
@@ -87,15 +92,16 @@ func newObservingCommander(log controllerutil.Logger, cluster *v1.ClickHouseClus
 	}, true
 }
 
-func newCommander(log controllerutil.Logger, cluster *v1.ClickHouseCluster, secret *corev1.Secret, dialer controllerutil.DialContextFunc, cache *connCache) *commander {
+func newCommander(log controllerutil.Logger, cluster *v1.ClickHouseCluster, secret *corev1.Secret, dialer controllerutil.DialContextFunc, resolver replicaResolver, cache *connCache) *commander {
 	log = log.Named("commander")
 	credHash, _ := controllerutil.DeepHashObject(secret.Data[SecretKeyManagementPassword])
 
 	return &commander{
-		log:     log,
-		entry:   cache.Get(cluster.NamespacedName(), credHash, log),
-		cluster: cluster,
-		dialer:  dialer,
+		log:      log,
+		entry:    cache.Get(cluster.NamespacedName(), credHash, log),
+		cluster:  cluster,
+		dialer:   dialer,
+		resolver: resolver,
 		auth: clickhouse.Auth{
 			Username: OperatorManagementUsername,
 			Password: string(secret.Data[SecretKeyManagementPassword]),
@@ -189,29 +195,42 @@ func (cmd *commander) ReloadConfig(ctx context.Context, id v1.ClickHouseReplicaI
 	return nil
 }
 
-func (cmd *commander) SyncDatabases(ctx context.Context, log controllerutil.Logger, replicas []v1.ClickHouseReplicaID) bool {
-	result := true
+// SyncDatabases creates the sources' databases on every target and reports the succeeded targets, none if a source is unlisted.
+func (cmd *commander) SyncDatabases(
+	ctx context.Context,
+	log controllerutil.Logger,
+	sources, targets []v1.ClickHouseReplicaID,
+	opts ...controllerutil.ParallelOption,
+) map[v1.ClickHouseReplicaID]bool {
+	synced := map[v1.ClickHouseReplicaID]bool{}
 
-	replicaDatabases := controllerutil.ExecuteParallel(replicas, func(id v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, map[string]databaseDescriptor, error) {
-		databases, err := cmd.Databases(ctx, id)
-		return id, databases, err
-	})
+	replicas := slices.Concat(sources, targets)
+	slices.SortFunc(replicas, compareReplicaID)
 
-	databases := map[string]databaseDescriptor{}
+	replicaDatabases := controllerutil.ExecuteParallel(ctx, slices.Compact(replicas), cmd.Databases, opts...)
+
 	for id, dbs := range replicaDatabases {
 		if dbs.Err != nil {
 			log.Warn("failed to get databases from replica", "replica_id", id, "error", dbs.Err)
+		}
+	}
 
-			result = false
+	// Without every source the database list is incomplete: create what is known, but report no target synced.
+	allSourcesListed := true
+	databases := map[string]databaseDescriptor{}
+
+	for _, id := range sources {
+		if replicaDatabases[id].Err != nil {
+			allSourcesListed = false
 			continue
 		}
 
-		databases = controllerutil.MergeMaps(databases, dbs.Result)
+		maps.Copy(databases, replicaDatabases[id].Result)
 	}
 
-	results := controllerutil.ExecuteParallel(replicas, func(id v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, struct{}, error) {
-		if len(databases) == len(replicaDatabases[id].Result) {
-			return id, struct{}{}, nil
+	results := controllerutil.ExecuteParallel(ctx, targets, func(ctx context.Context, id v1.ClickHouseReplicaID) (struct{}, error) {
+		if err := replicaDatabases[id].Err; err != nil {
+			return struct{}{}, err
 		}
 
 		dbsToSync := map[string]databaseDescriptor{}
@@ -221,18 +240,22 @@ func (cmd *commander) SyncDatabases(ctx context.Context, log controllerutil.Logg
 			}
 		}
 
-		return id, struct{}{}, cmd.CreateDatabases(ctx, log, id, dbsToSync)
-	})
+		return struct{}{}, cmd.CreateDatabases(ctx, log, id, dbsToSync)
+	}, opts...)
 
 	for id, res := range results {
 		if res.Err != nil {
-			log.Info("failed to create databases", "replica_id", id, "error", res.Err)
+			log.Warn("failed to sync databases", "replica_id", id, "error", res.Err)
 
-			result = false
+			continue
+		}
+
+		if allSourcesListed {
+			synced[id] = true
 		}
 	}
 
-	return result
+	return synced
 }
 
 func (cmd *commander) Databases(ctx context.Context, id v1.ClickHouseReplicaID) (map[string]databaseDescriptor, error) {
@@ -276,7 +299,7 @@ func (cmd *commander) CreateDatabases(ctx context.Context, log controllerutil.Lo
 	for name, desc := range databases {
 		ctx := dbCtx(ctx, name)
 
-		log.Debug("creating database", "replica_id", id, "database", name)
+		log.Info("creating database", "replica_id", id, "database", name)
 
 		if err = cmd.createDatabase(ctx, log, conn, id, name, fmt.Sprintf(
 			"CREATE DATABASE IF NOT EXISTS {database:Identifier} UUID '%s' ENGINE = %s",
@@ -322,7 +345,6 @@ func (cmd *commander) EnsureReplicaDefaultDatabaseEngine(ctx context.Context, lo
 
 		var count uint64
 		if err = conn.QueryRow(ctx, "SELECT COUNT() FROM system.tables WHERE database='default'").Scan(&count); err != nil {
-			log.Error(err, "error checking if database 'default' has tables")
 			return false, fmt.Errorf("check tables in  %s: %w", id, err)
 		}
 
@@ -331,14 +353,14 @@ func (cmd *commander) EnsureReplicaDefaultDatabaseEngine(ctx context.Context, lo
 			return false, nil
 		}
 
-		log.Debug("dropping default database")
+		log.Info("dropping default database")
 
 		if err := conn.Exec(ctx, "DROP DATABASE default SYNC"); err != nil {
 			return false, fmt.Errorf("failed to drop default database on replica %s: %w", id, err)
 		}
 	}
 
-	log.Debug("creating replicated default database")
+	log.Info("creating replicated default database")
 
 	defaultDatabaseUUID := uuid.NewSHA1(uuid.Nil, []byte(cmd.cluster.SpecificName())).String()
 	if err = cmd.createDatabase(ctx, log, conn, id, "default", createDefaultDatabaseQuery, defaultDatabaseUUID); err != nil {
@@ -348,7 +370,7 @@ func (cmd *commander) EnsureReplicaDefaultDatabaseEngine(ctx context.Context, lo
 	return true, nil
 }
 
-func (cmd *commander) SyncShard(ctx context.Context, log controllerutil.Logger, shardID int32) error {
+func (cmd *commander) SyncShard(ctx context.Context, log controllerutil.Logger, shardID int32, opts ...controllerutil.ParallelOption) error {
 	replicasToSync := make([]v1.ClickHouseReplicaID, 0, cmd.cluster.Replicas())
 	for id := range cmd.cluster.Replicas() {
 		replicasToSync = append(replicasToSync, v1.ClickHouseReplicaID{
@@ -357,14 +379,14 @@ func (cmd *commander) SyncShard(ctx context.Context, log controllerutil.Logger, 
 		})
 	}
 
-	results := controllerutil.ExecuteParallel(replicasToSync, func(id v1.ClickHouseReplicaID) (v1.ClickHouseReplicaID, struct{}, error) {
+	results := controllerutil.ExecuteParallel(ctx, replicasToSync, func(ctx context.Context, id v1.ClickHouseReplicaID) (struct{}, error) {
 		errs := cmd.SyncReplica(ctx, log.With("replica_id", id), id)
 		if len(errs) > 0 {
-			return id, struct{}{}, fmt.Errorf("sync replica %s: %w", id, errors.Join(errs...))
+			return struct{}{}, fmt.Errorf("sync replica %s: %w", id, errors.Join(errs...))
 		}
 
-		return id, struct{}{}, nil
-	})
+		return struct{}{}, nil
+	}, opts...)
 
 	var errs []error
 	for _, res := range results {
@@ -480,7 +502,7 @@ func (cmd *commander) CleanupDatabaseReplicas(
 		total++
 
 		if err = rows.Scan(&database, &toDrop.ShardID, &toDrop.Index, &isActive); err != nil {
-			log.Info("failed to scan stale database replica", "error", err)
+			log.Warn("failed to scan stale database replica", "error", err)
 			continue
 		}
 
@@ -494,12 +516,12 @@ func (cmd *commander) CleanupDatabaseReplicas(
 			continue
 		}
 
-		log.Debug("deleting stale database replica", "database", database, "replica_id", toDrop)
+		log.Info("deleting stale database replica", "database", database, "replica_id", toDrop)
 
 		// Both parameters don't support query parameters, and arg binding doesn't support identifiers
 		err = conn.Exec(ctx, fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%d|%d' FROM DATABASE `%s`", toDrop.ShardID, toDrop.Index, database))
 		if err != nil {
-			log.Info("failed to drop stale database replica", "replica_id", toDrop, "error", err)
+			log.Warn("failed to drop stale database replica", "replica_id", toDrop, "error", err)
 			continue
 		}
 
@@ -600,17 +622,21 @@ func (cmd *commander) shardPeerConn(ctx context.Context, exclude v1.ClickHouseRe
 }
 
 func (cmd *commander) getConn(id v1.ClickHouseReplicaID) (clickhouse.Conn, error) {
-	return cmd.entry.Conn(id, func() (clickhouse.Conn, error) {
-		cmd.log.Debug("creating new ClickHouse connection", "replica_id", id)
+	addr, err := cmd.resolver(id)
+	if err != nil {
+		return nil, fmt.Errorf("resolve replica %s address: %w", id, err)
+	}
+
+	return cmd.entry.Conn(id, addr, func() (clickhouse.Conn, error) {
+		cmd.log.Debug("creating new ClickHouse connection", "replica_id", id, "addr", addr)
 
 		conn, err := clickhouse.Open(&clickhouse.Options{
-			Addr:        []string{net.JoinHostPort(cmd.cluster.InternalHostnameByID(id), strconv.FormatInt(int64(PortManagement), 10))},
+			Addr:        []string{addr},
 			Auth:        cmd.auth,
 			DialContext: cmd.dialer,
 			DialTimeout: dialTimeout,
 		})
 		if err != nil {
-			cmd.log.Error(err, "failed to open ClickHouse connection", "replica_id", id)
 			return nil, fmt.Errorf("open ClickHouse connection: %w", err)
 		}
 

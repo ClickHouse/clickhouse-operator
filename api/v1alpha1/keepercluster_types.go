@@ -1,7 +1,6 @@
 package v1alpha1
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 
@@ -202,6 +201,7 @@ type KeeperClusterStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=chk;keeper
+// +kubebuilder:storageversion
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status"
 // +kubebuilder:printcolumn:name="Status",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].message"
 // +kubebuilder:printcolumn:name="ReadyReplicas",type="number",JSONPath=".status.readyReplicas"
@@ -229,7 +229,11 @@ type KeeperReplicaID int32
 func KeeperReplicaIDFromLabels(labels map[string]string) (KeeperReplicaID, error) {
 	idStr, ok := labels[controllerutil.LabelKeeperReplicaID]
 	if !ok {
-		return 0, errors.New("missing replica ID label")
+		return 0, fmt.Errorf("missing replica ID label: %w", ErrNotReplicaResource)
+	}
+
+	if idStr == controllerutil.LabelKeeperAllReplicas {
+		return 0, fmt.Errorf("replica ID label %q: %w", idStr, ErrNotReplicaResource)
 	}
 
 	id, err := strconv.ParseInt(idStr, 10, 32)

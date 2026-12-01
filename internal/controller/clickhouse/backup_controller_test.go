@@ -223,7 +223,7 @@ var _ = When("reconciling backup resources", Ordered, func() {
 			Client:   suite.Client,
 			Logger:   suite.Log.Named("backup"),
 			Recorder: recorder,
-			NewExecutor: func(controllerutil.Logger, *v1.ClickHouseCluster, *corev1.Secret) backupExecutor {
+			NewExecutor: func(context.Context, controllerutil.Logger, *v1.ClickHouseCluster, *corev1.Secret) backupExecutor {
 				return executor
 			},
 		}
