@@ -33,7 +33,8 @@ type ClickHouseScheduledBackupSpec struct {
 	FullBackupInterval *int32 `json:"fullBackupInterval,omitempty"`
 
 	// SuccessfulBackupsHistoryLimit is the number of completed ClickHouseBackup resources to keep.
-	// The most recent full backup and the base backups of the kept incremental backups are always kept.
+	// The most recent full backup, the incremental backups based on it and the base backups of the kept
+	// incremental backups are always kept.
 	// Deleting a ClickHouseBackup resource does not delete the backup data from the storage.
 	// +optional
 	// +kubebuilder:default:=10

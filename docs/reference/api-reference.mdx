@@ -31,7 +31,7 @@ BackupOperationStatus is the observed state shared by backups and restores.
 | `conditions` | [Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array |  | false |  |
 | `phase` | [BackupPhase](#backupphase) | Phase is the lifecycle phase of the operation. | false |  |
 | `id` | string | ID identifies the operation in the `system.backups` table of the replica that executes it. | false |  |
-| `replica` | [BackupReplica](#backupreplica) | Replica is the cluster replica that executes the operation. | false |  |
+| `replica` | [BackupReplica](#backupreplica) | Replica is the cluster replica chosen to execute the operation. It is recorded before the operation<br />is submitted. | false |  |
 | `location` | string | Location is the URL of the backup in the storage. | false |  |
 | `startTime` | [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta) | StartTime is the time the operation was submitted to ClickHouse. | false |  |
 | `completionTime` | [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta) | CompletionTime is the time the operation finished. | false |  |
@@ -180,7 +180,7 @@ ClickHouseBackupStatus defines the observed state of ClickHouseBackup.
 | `conditions` | [Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array |  | false |  |
 | `phase` | [BackupPhase](#backupphase) | Phase is the lifecycle phase of the operation. | false |  |
 | `id` | string | ID identifies the operation in the `system.backups` table of the replica that executes it. | false |  |
-| `replica` | [BackupReplica](#backupreplica) | Replica is the cluster replica that executes the operation. | false |  |
+| `replica` | [BackupReplica](#backupreplica) | Replica is the cluster replica chosen to execute the operation. It is recorded before the operation<br />is submitted. | false |  |
 | `location` | string | Location is the URL of the backup in the storage. | false |  |
 | `startTime` | [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta) | StartTime is the time the operation was submitted to ClickHouse. | false |  |
 | `completionTime` | [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta) | CompletionTime is the time the operation finished. | false |  |
@@ -359,7 +359,7 @@ ClickHouseRestoreStatus defines the observed state of ClickHouseRestore.
 | `conditions` | [Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array |  | false |  |
 | `phase` | [BackupPhase](#backupphase) | Phase is the lifecycle phase of the operation. | false |  |
 | `id` | string | ID identifies the operation in the `system.backups` table of the replica that executes it. | false |  |
-| `replica` | [BackupReplica](#backupreplica) | Replica is the cluster replica that executes the operation. | false |  |
+| `replica` | [BackupReplica](#backupreplica) | Replica is the cluster replica chosen to execute the operation. It is recorded before the operation<br />is submitted. | false |  |
 | `location` | string | Location is the URL of the backup in the storage. | false |  |
 | `startTime` | [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta) | StartTime is the time the operation was submitted to ClickHouse. | false |  |
 | `completionTime` | [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta) | CompletionTime is the time the operation finished. | false |  |
@@ -412,7 +412,7 @@ ClickHouseScheduledBackupSpec defines the desired state of ClickHouseScheduledBa
 | `timeZone` | string | TimeZone is the IANA time zone name the schedule is evaluated in. Defaults to UTC. | false |  |
 | `suspend` | boolean | Suspend stops the creation of new backups. Backups that are already running are not affected. | false |  |
 | `fullBackupInterval` | integer | FullBackupInterval makes the schedule take incremental backups: every full backup is followed by<br />`fullBackupInterval - 1` incremental backups based on it.<br />When unset or 1, every backup is a full backup. | false |  |
-| `successfulBackupsHistoryLimit` | integer | SuccessfulBackupsHistoryLimit is the number of completed ClickHouseBackup resources to keep.<br />The most recent full backup and the base backups of the kept incremental backups are always kept.<br />Deleting a ClickHouseBackup resource does not delete the backup data from the storage. | false | 10 |
+| `successfulBackupsHistoryLimit` | integer | SuccessfulBackupsHistoryLimit is the number of completed ClickHouseBackup resources to keep.<br />The most recent full backup, the incremental backups based on it and the base backups of the kept<br />incremental backups are always kept.<br />Deleting a ClickHouseBackup resource does not delete the backup data from the storage. | false | 10 |
 | `failedBackupsHistoryLimit` | integer | FailedBackupsHistoryLimit is the number of failed ClickHouseBackup resources to keep. | false | 3 |
 | `template` | [ClickHouseBackupTemplate](#clickhousebackuptemplate) | Template describes the backups created by the schedule. | true |  |
 

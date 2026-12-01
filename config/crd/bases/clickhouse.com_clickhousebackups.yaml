@@ -307,7 +307,9 @@ spec:
                 - Failed
                 type: string
               replica:
-                description: Replica is the cluster replica that executes the operation.
+                description: |-
+                  Replica is the cluster replica chosen to execute the operation. It is recorded before the operation
+                  is submitted.
                 properties:
                   index:
                     description: Index is the index of the replica within the shard.

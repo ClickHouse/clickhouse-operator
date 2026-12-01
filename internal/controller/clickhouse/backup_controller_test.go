@@ -460,6 +460,47 @@ var _ = When("reconciling backup resources", Ordered, func() {
 			Expect(completedCondition(incremental.Status.Conditions).Reason).To(Equal(v1.BackupConditionReasonBackupFailed))
 		})
 
+		It("should record the replica before submitting the backup", func(ctx context.Context) {
+			backup := newBackup(ctx, "recorded")
+			executor.startErr = errors.New("connection lost")
+
+			_, err := backupReconciler{controller}.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(backup)})
+			Expect(err).To(MatchError(ContainSubstring("connection lost")))
+			Expect(suite.Client.Get(ctx, client.ObjectKeyFromObject(backup), backup)).To(Succeed())
+			Expect(backup.Status.Replica).To(Equal(&v1.BackupReplica{ShardID: 0, Index: 0}))
+			Expect(backup.Status.ID).To(BeEmpty())
+
+			executor.startErr = nil
+
+			reconcileBackup(ctx, backup)
+			Expect(backup.Status.Phase).To(Equal(v1.BackupPhaseRunning))
+			Expect(executor.replicas).To(Equal([]v1.ClickHouseReplicaID{{ShardID: 0, Index: 0}}))
+		})
+
+		It("should submit a retried backup to the replica chosen first", func(ctx context.Context) {
+			backup := newBackup(ctx, "assigned")
+			backup.Status.Replica = &v1.BackupReplica{ShardID: 0, Index: 1}
+			Expect(suite.Client.Status().Update(ctx, backup)).To(Succeed())
+
+			By("waiting while the chosen replica is unreachable")
+
+			executor.unreachable = true
+
+			result := reconcileBackup(ctx, backup)
+			Expect(result.RequeueAfter).To(Equal(backupWaitInterval))
+			Expect(backup.Status.Phase).To(Equal(v1.BackupPhasePending))
+			Expect(executor.queries).To(BeEmpty())
+
+			By("submitting to it once it is back")
+
+			executor.unreachable = false
+
+			reconcileBackup(ctx, backup)
+			Expect(backup.Status.Phase).To(Equal(v1.BackupPhaseRunning))
+			Expect(backup.Status.Replica).To(Equal(&v1.BackupReplica{ShardID: 0, Index: 1}))
+			Expect(executor.replicas).To(Equal([]v1.ClickHouseReplicaID{{ShardID: 0, Index: 1}}))
+		})
+
 		It("should reject invalid specs", func(ctx context.Context) {
 			By("changing the spec of a created backup")
 
@@ -849,6 +890,41 @@ var _ = When("reconciling backup resources", Ordered, func() {
 			reconcileScheduled(ctx, scheduled)
 			Expect(names()).NotTo(ContainElements(full.Name, incremental1.Name, incremental2.Name))
 			Expect(names()).To(ContainElements(nextFull.Name, newIncremental.Name))
+		})
+
+		It("should take the next full backup when the history is shorter than the chain", func(ctx context.Context) {
+			scheduled := newScheduled(ctx, "short-history", func(s *v1.ClickHouseScheduledBackup) {
+				s.Spec.FullBackupInterval = new(int32(4))
+				s.Spec.SuccessfulBackupsHistoryLimit = new(int32(1))
+			})
+
+			full := runBackup(ctx, scheduled, true)
+
+			for range 3 {
+				incremental := runBackup(ctx, scheduled, true)
+				Expect(incremental.Spec.BaseBackupRef).To(Equal(&corev1.LocalObjectReference{Name: full.Name}))
+			}
+
+			next := runBackup(ctx, scheduled, true)
+			Expect(next.Spec.BaseBackupRef).To(BeNil())
+
+			By("dropping the previous chain")
+
+			reconcileScheduled(ctx, scheduled)
+
+			for _, backup := range ownedBackups(ctx, scheduled) {
+				Expect(backup.Name).NotTo(Equal(full.Name))
+				Expect(backup.Spec.BaseBackupRef).NotTo(Equal(&corev1.LocalObjectReference{Name: full.Name}))
+			}
+		})
+
+		It("should evaluate the schedule in UTC unless a time zone is set", func() {
+			// Midnight in a zone five hours ahead of UTC, as an operator process running there would see it.
+			at := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.FixedZone("east", 5*60*60))
+
+			schedule, err := parseBackupSchedule(v1.ClickHouseScheduledBackupSpec{Schedule: "0 2 * * *"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(schedule.Next(at).UTC()).To(Equal(time.Date(2026, time.January, 1, 2, 0, 0, 0, time.UTC)))
 		})
 
 		It("should reject invalid specs", func(ctx context.Context) {

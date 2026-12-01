@@ -246,12 +246,13 @@ func (*ScheduledBackupController) setScheduled(
 
 //nolint:ireturn // the cron parser returns the interface
 func parseBackupSchedule(spec v1.ClickHouseScheduledBackupSpec) (cron.Schedule, error) {
-	expression := spec.Schedule
+	// The location is always explicit: without it the parser follows the time zone of the operator process.
+	timeZone := "UTC"
 	if spec.TimeZone != nil && *spec.TimeZone != "" {
-		expression = fmt.Sprintf("CRON_TZ=%s %s", *spec.TimeZone, spec.Schedule)
+		timeZone = *spec.TimeZone
 	}
 
-	schedule, err := cron.ParseStandard(expression)
+	schedule, err := cron.ParseStandard(fmt.Sprintf("CRON_TZ=%s %s", timeZone, spec.Schedule))
 	if err != nil {
 		return nil, fmt.Errorf("parse schedule %q: %w", spec.Schedule, err)
 	}
@@ -318,7 +319,8 @@ func incrementalBase(backups []v1.ClickHouseBackup, interval *int32) string {
 }
 
 // expiredBackups selects the finished backups that exceed the history limits.
-// The most recent full backup and the base backups of the kept backups are never selected.
+// The most recent full backup, the incremental backups based on it and the base backups of the kept
+// backups are never selected.
 func expiredBackups(backups []v1.ClickHouseBackup, successfulLimit, failedLimit *int32) map[string]struct{} {
 	var completed, failed []*v1.ClickHouseBackup
 
@@ -339,35 +341,46 @@ func expiredBackups(backups []v1.ClickHouseBackup, successfulLimit, failedLimit 
 		}
 	}
 
+	// The chain of the most recent full backup is kept whole: incrementalBase counts its incremental
+	// backups to decide when the next full backup is due.
+	for _, full := range slices.Backward(completed) {
+		if full.IsIncremental() {
+			continue
+		}
+
+		protected[full.Name] = struct{}{}
+
+		for i := range backups {
+			if backups[i].IsIncremental() && backups[i].Spec.BaseBackupRef.Name == full.Name {
+				protected[backups[i].Name] = struct{}{}
+			}
+		}
+
+		break
+	}
+
+	if successfulLimit != nil && len(completed) > int(*successfulLimit) {
+		for _, backup := range completed[len(completed)-int(*successfulLimit):] {
+			protectBase(protected, backup)
+		}
+	}
+
 	expired := map[string]struct{}{}
 
-	if failedLimit != nil && len(failed) > int(*failedLimit) {
-		for _, backup := range failed[:len(failed)-int(*failedLimit)] {
-			expired[backup.Name] = struct{}{}
+	expire := func(finished []*v1.ClickHouseBackup, limit *int32) {
+		if limit == nil || len(finished) <= int(*limit) {
+			return
+		}
+
+		for _, backup := range finished[:len(finished)-int(*limit)] {
+			if _, ok := protected[backup.Name]; !ok {
+				expired[backup.Name] = struct{}{}
+			}
 		}
 	}
 
-	if successfulLimit == nil || len(completed) <= int(*successfulLimit) {
-		return expired
-	}
-
-	kept := completed[len(completed)-int(*successfulLimit):]
-	for _, backup := range kept {
-		protectBase(protected, backup)
-	}
-
-	for _, c := range slices.Backward(completed) {
-		if !c.IsIncremental() {
-			protected[c.Name] = struct{}{}
-			break
-		}
-	}
-
-	for _, backup := range completed[:len(completed)-int(*successfulLimit)] {
-		if _, ok := protected[backup.Name]; !ok {
-			expired[backup.Name] = struct{}{}
-		}
-	}
+	expire(failed, failedLimit)
+	expire(completed, successfulLimit)
 
 	return expired
 }

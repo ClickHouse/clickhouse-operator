@@ -374,7 +374,7 @@ func (c *BackupController) reconcileOperation(ctx context.Context, log controlle
 	return c.poll(ctx, log, op, cluster, executor)
 }
 
-// start submits the operation to the first reachable replica.
+// start submits the operation to the first reachable replica, or to the replica an earlier attempt chose.
 func (c *BackupController) start(
 	ctx context.Context,
 	log controllerutil.Logger,
@@ -395,9 +395,24 @@ func (c *BackupController) start(
 		return c.wait(ctx, op, blocker.Reason, blocker.Message)
 	}
 
-	replica, ok := pickBackupReplica(ctx, cluster, executor)
-	if !ok {
-		return c.wait(ctx, op, v1.BackupConditionReasonClusterNotReady, "no replica of the cluster is reachable")
+	replica, ok := assignedBackupReplica(op, cluster)
+	if ok {
+		if !backupReplicaReachable(ctx, executor, replica) {
+			return c.wait(ctx, op, v1.BackupConditionReasonClusterNotReady,
+				fmt.Sprintf("replica %s chosen for the operation is not reachable", replica))
+		}
+	} else {
+		replica, ok = pickBackupReplica(ctx, cluster, executor)
+		if !ok {
+			return c.wait(ctx, op, v1.BackupConditionReasonClusterNotReady, "no replica of the cluster is reachable")
+		}
+
+		// Recorded before the statement is submitted: a retry has to reach the same replica, the only one
+		// that knows whether the operation was already accepted.
+		op.Status.Replica = &v1.BackupReplica{ShardID: replica.ShardID, Index: replica.Index}
+		if err := c.Status().Update(ctx, op.Object); err != nil {
+			return statusUpdateResult(err)
+		}
 	}
 
 	if stmt.usesServerCredentials() {
@@ -558,21 +573,36 @@ func (*BackupController) setCompleted(op *backupOperation, status metav1.Conditi
 	})
 }
 
+// assignedBackupReplica returns the replica an earlier attempt recorded, unless it left the cluster.
+func assignedBackupReplica(op *backupOperation, cluster *v1.ClickHouseCluster) (v1.ClickHouseReplicaID, bool) {
+	if op.Status.Replica == nil {
+		return v1.ClickHouseReplicaID{}, false
+	}
+
+	id := v1.ClickHouseReplicaID{ShardID: op.Status.Replica.ShardID, Index: op.Status.Replica.Index}
+	if id.ShardID >= cluster.Shards() || id.Index >= cluster.Replicas() {
+		return v1.ClickHouseReplicaID{}, false
+	}
+
+	return id, true
+}
+
 // pickBackupReplica returns the first replica that accepts connections.
-// The order is stable, so a repeated submission reaches the replica that already knows the operation.
 func pickBackupReplica(ctx context.Context, cluster *v1.ClickHouseCluster, executor backupExecutor) (v1.ClickHouseReplicaID, bool) {
 	for id := range cluster.ReplicaIDs() {
-		pingCtx, cancel := context.WithTimeout(ctx, chctrl.LoadReplicaStateTimeout)
-		err := executor.Ping(pingCtx, id)
-
-		cancel()
-
-		if err == nil {
+		if backupReplicaReachable(ctx, executor, id) {
 			return id, true
 		}
 	}
 
 	return v1.ClickHouseReplicaID{}, false
+}
+
+func backupReplicaReachable(ctx context.Context, executor backupExecutor, id v1.ClickHouseReplicaID) bool {
+	ctx, cancel := context.WithTimeout(ctx, chctrl.LoadReplicaStateTimeout)
+	defer cancel()
+
+	return executor.Ping(ctx, id) == nil
 }
 
 // errorSummary drops the stack trace ClickHouse appends to the stored error and limits the message size.

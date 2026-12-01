@@ -177,7 +177,7 @@ The created backups are named `<schedule name>-<run time>`, for example `nightly
 | `schedule` | Cron expression of the runs, evaluated in UTC unless `timeZone` is set. |
 | `suspend` | Stops the creation of new backups without affecting the running ones. |
 | `fullBackupInterval` | With a value of `N`, every full backup is followed by `N - 1` incremental backups based on it. When unset, every backup is full. A failed full backup is taken again on the next run. |
-| `successfulBackupsHistoryLimit` | Number of completed `ClickHouseBackup` resources to keep, 10 by default. The most recent full backup and the base backups of the kept incremental backups are always kept. |
+| `successfulBackupsHistoryLimit` | Number of completed `ClickHouseBackup` resources to keep, 10 by default. The most recent full backup, the incremental backups based on it and the base backups of the kept incremental backups are always kept. |
 | `failedBackupsHistoryLimit` | Number of failed `ClickHouseBackup` resources to keep, 3 by default. |
 | `template.spec` | Spec of the created backups. `baseBackupRef` is managed by the schedule. |
 

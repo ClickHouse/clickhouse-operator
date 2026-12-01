@@ -116,7 +116,8 @@ type BackupOperationStatus struct {
 	// +optional
 	ID string `json:"id,omitempty"`
 
-	// Replica is the cluster replica that executes the operation.
+	// Replica is the cluster replica chosen to execute the operation. It is recorded before the operation
+	// is submitted.
 	// +optional
 	Replica *BackupReplica `json:"replica,omitempty"`
 
