@@ -88,7 +88,7 @@ def main():
             extra_files.append(archive)
     # Ginkgo writes report/junit-report.xml under each suite's package dir.
     result = build_job_result(
-        report_glob="**/report/junit-report.xml",
+        report_glob=f"{REPORT_DIR}/junit-report.xml",
         run_exit_code=exit_code,
         stopwatch=sw,
         extra_files=extra_files,
