@@ -252,11 +252,13 @@ func templateConfigMap(cr *v1.KeeperCluster, id v1.KeeperReplicaID) (*corev1.Con
 	}
 
 	return &corev1.ConfigMap{
-		Kind:        "ConfigMap",
-		APIVersion:  "v1",
-		Name:        cr.ConfigMapNameByReplicaID(id),
-		Namespace:   cr.Namespace,
-		Labels:      controllerutil.MergeMaps(cr.Spec.Labels, replicaLabels(cr, id)),
+		Kind:       "ConfigMap",
+		APIVersion: "v1",
+		Name:       cr.ConfigMapNameByReplicaID(id),
+		Namespace:  cr.Namespace,
+		Labels: controllerutil.MergeMaps(cr.Spec.Labels, replicaLabels(cr, id), map[string]string{
+			controllerutil.LabelClusterKey: cr.Name,
+		}),
 		Annotations: cr.Spec.Annotations,
 		Data:        cfg,
 	}, nil

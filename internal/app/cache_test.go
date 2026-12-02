@@ -6,8 +6,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/zap"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -19,46 +19,40 @@ import (
 )
 
 var _ = Describe("Label-filtered cache", func() {
-	It("selects only operator-managed objects", func() {
-		Expect(managedSelector().Matches(labels.Set(controllerutil.ManagedByLabels()))).To(BeTrue())
-		Expect(managedSelector().Matches(labels.Set{"app": "unrelated"})).To(BeFalse())
+	It("selects objects labeled with a cluster", func() {
+		Expect(clusterSelector().Matches(labels.Set{controllerutil.LabelClusterKey: "any"})).To(BeTrue())
+		Expect(clusterSelector().Matches(labels.Set{controllerutil.LabelAppKey: "unrelated"})).To(BeFalse())
 	})
 
-	It("selects ClickHouse, Keeper and version probe pods", func() {
-		for _, role := range []string{
-			controllerutil.LabelClickHouseValue,
-			controllerutil.LabelKeeperValue,
-			controllerutil.LabelVersionProbe,
-		} {
-			Expect(workloadSelector().Matches(labels.Set{controllerutil.LabelRoleKey: role})).To(BeTrue(), role)
-		}
-
-		Expect(workloadSelector().Matches(labels.Set{"app": "unrelated"})).To(BeFalse())
+	It("selects objects by operator role", func() {
+		selector := roleSelector(controllerutil.LabelClickHouseValue, controllerutil.LabelKeeperValue)
+		Expect(selector.Matches(labels.Set{controllerutil.LabelRoleKey: controllerutil.LabelClickHouseValue})).To(BeTrue())
+		Expect(selector.Matches(labels.Set{controllerutil.LabelRoleKey: controllerutil.LabelKeeperValue})).To(BeTrue())
+		Expect(selector.Matches(labels.Set{controllerutil.LabelRoleKey: controllerutil.LabelVersionProbe})).To(BeFalse())
+		Expect(selector.Matches(labels.Set{controllerutil.LabelAppKey: "unrelated"})).To(BeFalse())
 	})
 
 	It("restricts every watched built-in kind", func() {
-		byObject := cacheByObject()
-		for obj, cfg := range byObject {
+		for obj, cfg := range cacheByObject() {
 			Expect(cfg.Label).NotTo(BeNil(), "%T", obj)
 			Expect(cfg.Label.Empty()).To(BeFalse(), "%T", obj)
 		}
-
-		Expect(byObject).To(HaveLen(len(managedKinds) + 2))
 	})
 })
 
-var _ = Describe("labelManagedResources", func() {
+var _ = Describe("labelLegacyKeeperResources", func() {
 	const namespace = "default"
 
 	var (
-		cli     client.Client
-		cluster *v1.ClickHouseCluster
+		cli    client.Client
+		keeper *v1.KeeperCluster
+		logger controllerutil.Logger
 	)
 
 	controlledBy := func(owner client.Object) []metav1.OwnerReference {
 		return []metav1.OwnerReference{{
 			APIVersion: v1.GroupVersion.String(),
-			Kind:       "ClickHouseCluster",
+			Kind:       "KeeperCluster",
 			Name:       owner.GetName(),
 			UID:        owner.GetUID(),
 			Controller: new(true),
@@ -66,46 +60,46 @@ var _ = Describe("labelManagedResources", func() {
 	}
 
 	BeforeEach(func() {
-		cluster = &v1.ClickHouseCluster{
-			Name: "test", Namespace: namespace, UID: "cluster-uid",
+		logger = controllerutil.NewLogger(zap.NewNop())
+		keeper = &v1.KeeperCluster{
+			Name: "test", Namespace: namespace, UID: "keeper-uid",
 		}
 
-		appLabels := map[string]string{controllerutil.LabelAppKey: cluster.SpecificName()}
+		appLabels := map[string]string{controllerutil.LabelAppKey: keeper.SpecificName()}
 
 		cli = fake.NewClientBuilder().WithScheme(NewScheme()).WithObjects(
-			cluster,
+			keeper,
 			// Created by an older operator version: must be labeled.
 			&corev1.ConfigMap{
-				Name: "owned-cm", Namespace: namespace, Labels: appLabels, OwnerReferences: controlledBy(cluster)},
-			// Inherited another managed-by value from the cluster's spec.labels: must be relabeled.
-			&appsv1.StatefulSet{
-				Name: "owned-sts", Namespace: namespace, OwnerReferences: controlledBy(cluster),
-				Labels: controllerutil.MergeMaps(appLabels, map[string]string{controllerutil.LabelManagedByKey: "Helm"})},
+				Name: "quorum", Namespace: namespace, Labels: appLabels, OwnerReferences: controlledBy(keeper)},
+			&policyv1.PodDisruptionBudget{
+				Name: "pdb", Namespace: namespace, Labels: appLabels, OwnerReferences: controlledBy(keeper)},
 			// Same app label but not controlled by the cluster: must be left alone.
-			&corev1.Secret{
-				Name: "foreign-secret", Namespace: namespace, Labels: appLabels},
+			&corev1.Service{
+				Name: "foreign", Namespace: namespace, Labels: appLabels},
 		).Build()
 	})
 
-	It("labels objects controlled by a cluster and nothing else", func(ctx context.Context) {
-		Expect(labelManagedResources(ctx, cli, nil, controllerutil.NewLogger(zap.NewNop()))).To(Succeed())
+	It("labels objects controlled by a KeeperCluster and nothing else", func(ctx context.Context) {
+		Expect(labelLegacyKeeperResources(ctx, cli, nil, logger)).To(Succeed())
 
 		var cm corev1.ConfigMap
-		Expect(cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "owned-cm"}, &cm)).To(Succeed())
-		Expect(cm.Labels).To(HaveKeyWithValue(controllerutil.LabelManagedByKey, controllerutil.LabelManagedByValue))
-		Expect(cm.Labels).To(HaveKeyWithValue(controllerutil.LabelAppKey, cluster.SpecificName()))
+		Expect(cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "quorum"}, &cm)).To(Succeed())
+		Expect(cm.Labels).To(HaveKeyWithValue(controllerutil.LabelClusterKey, keeper.Name))
+		Expect(cm.Labels).To(HaveKeyWithValue(controllerutil.LabelAppKey, keeper.SpecificName()))
+		Expect(clusterSelector().Matches(labels.Set(cm.Labels))).To(BeTrue())
 
-		var sts appsv1.StatefulSet
-		Expect(cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "owned-sts"}, &sts)).To(Succeed())
-		Expect(sts.Labels).To(HaveKeyWithValue(controllerutil.LabelManagedByKey, controllerutil.LabelManagedByValue))
+		var pdb policyv1.PodDisruptionBudget
+		Expect(cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "pdb"}, &pdb)).To(Succeed())
+		Expect(pdb.Labels).To(HaveKeyWithValue(controllerutil.LabelClusterKey, keeper.Name))
 
-		var secret corev1.Secret
-		Expect(cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "foreign-secret"}, &secret)).To(Succeed())
-		Expect(secret.Labels).NotTo(HaveKey(controllerutil.LabelManagedByKey))
+		var svc corev1.Service
+		Expect(cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "foreign"}, &svc)).To(Succeed())
+		Expect(svc.Labels).NotTo(HaveKey(controllerutil.LabelClusterKey))
 	})
 
 	It("is idempotent", func(ctx context.Context) {
-		Expect(labelManagedResources(ctx, cli, []string{namespace}, controllerutil.NewLogger(zap.NewNop()))).To(Succeed())
-		Expect(labelManagedResources(ctx, cli, []string{namespace}, controllerutil.NewLogger(zap.NewNop()))).To(Succeed())
+		Expect(labelLegacyKeeperResources(ctx, cli, []string{namespace}, logger)).To(Succeed())
+		Expect(labelLegacyKeeperResources(ctx, cli, []string{namespace}, logger)).To(Succeed())
 	})
 })

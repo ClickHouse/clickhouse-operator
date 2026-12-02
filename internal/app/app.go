@@ -114,7 +114,7 @@ func New(components Components, settings Settings) (ctrl.Manager, error) {
 	mgrOptions.Cache.ByObject = cacheByObject()
 	mgrOptions.Client.Cache = &client.CacheOptions{DisableFor: uncachedObjects()}
 
-	if err := migrateManagedLabels(components, settings); err != nil {
+	if err := migrateLegacyLabels(components, settings); err != nil {
 		return nil, err
 	}
 
@@ -193,8 +193,8 @@ func New(components Components, settings Settings) (ctrl.Manager, error) {
 	return mgr, nil
 }
 
-// migrateManagedLabels labels resources created by older operator versions using a direct, uncached client.
-func migrateManagedLabels(components Components, settings Settings) error {
+// migrateLegacyLabels labels resources created by older operator versions using a direct, uncached client.
+func migrateLegacyLabels(components Components, settings Settings) error {
 	cli, err := client.New(components.RestConfig, client.Options{Scheme: NewScheme()})
 	if err != nil {
 		return fmt.Errorf("create migration client: %w", err)
@@ -203,8 +203,8 @@ func migrateManagedLabels(components Components, settings Settings) error {
 	ctx, cancel := context.WithTimeout(context.Background(), migrationTimeout)
 	defer cancel()
 
-	if err := labelManagedResources(ctx, cli, settings.WatchNamespace, components.Logger); err != nil {
-		return fmt.Errorf("label existing managed resources: %w", err)
+	if err := labelLegacyKeeperResources(ctx, cli, settings.WatchNamespace, components.Logger); err != nil {
+		return fmt.Errorf("label existing KeeperCluster resources: %w", err)
 	}
 
 	return nil
