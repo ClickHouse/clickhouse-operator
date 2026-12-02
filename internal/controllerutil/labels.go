@@ -13,7 +13,6 @@ const (
 	LabelAppKey         = "app"
 	LabelAppK8sKey      = "app.kubernetes.io/name"
 	LabelInstanceK8sKey = "app.kubernetes.io/instance"
-	LabelManagedByKey   = "app.kubernetes.io/managed-by"
 
 	LabelRoleKey             = "clickhouse.com/role"
 	LabelClusterKey          = "clickhouse.com/cluster"
@@ -29,14 +28,7 @@ const (
 	LabelClickHouseValue   = "clickhouse-server"
 	LabelVersionProbe      = "version-probe"
 	LabelOperatorValue     = "operator"
-	LabelManagedByValue    = "clickhouse-operator"
 )
-
-// ManagedByLabels returns the label set stamped on every object the operator creates directly.
-// The operator's informer caches are restricted to objects carrying it.
-func ManagedByLabels() map[string]string {
-	return map[string]string{LabelManagedByKey: LabelManagedByValue}
-}
 
 // DiskLabel returns the label set identifying a disk's volumeClaimTemplate/PVC by name.
 func DiskLabel(name string) map[string]string {

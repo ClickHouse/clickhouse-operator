@@ -371,7 +371,7 @@ func (rm *ResourceManager) buildVersionProbeJob(cfg VersionProbeConfig, revision
 	job.Name = rm.owner.SpecificResourceName("version-probe-" + revision[:8])
 
 	// Set reserved labels after overrides to ensure they are not modified by user overrides.
-	job.Labels = controllerutil.MergeMaps(job.Labels, controllerutil.ManagedByLabels(), map[string]string{
+	job.Labels = controllerutil.MergeMaps(job.Labels, map[string]string{
 		controllerutil.LabelAppKey:     rm.owner.SpecificName(),
 		controllerutil.LabelClusterKey: rm.owner.GetName(),
 		controllerutil.LabelRoleKey:    controllerutil.LabelVersionProbe,

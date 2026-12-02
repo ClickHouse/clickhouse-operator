@@ -132,7 +132,7 @@ func templateClusterSecrets(cr *v1.ClickHouseCluster, existing corev1.Secret) (c
 
 	secret.Name = cr.SecretName()
 	secret.Namespace = cr.Namespace
-	secret.Labels = controllerutil.MergeMaps(cr.Spec.Labels, controllerutil.ManagedByLabels(), map[string]string{
+	secret.Labels = controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
 		controllerutil.LabelAppKey:     cr.SpecificName(),
 		controllerutil.LabelClusterKey: cr.Name,
 	})

@@ -8,21 +8,10 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
-  - services
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - persistentvolumeclaims
   - pods
+  - secrets
+  - services
   verbs:
   - create
   - delete
@@ -47,7 +36,6 @@ rules:
   - delete
   - get
   - list
-  - patch
   - update
   - watch
 - apiGroups:
@@ -65,7 +53,6 @@ rules:
   - delete
   - get
   - list
-  - patch
   - watch
 - apiGroups:
   - clickhouse.com
@@ -112,7 +99,6 @@ rules:
   - delete
   - get
   - list
-  - patch
   - update
   - watch
 - apiGroups:
@@ -124,6 +110,5 @@ rules:
   - delete
   - get
   - list
-  - patch
   - update
   - watch
