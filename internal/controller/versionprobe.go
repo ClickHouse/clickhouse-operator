@@ -371,10 +371,14 @@ func (rm *ResourceManager) buildVersionProbeJob(cfg VersionProbeConfig, revision
 	job.Name = rm.owner.SpecificResourceName("version-probe-" + revision[:8])
 
 	// Set reserved labels after overrides to ensure they are not modified by user overrides.
-	job.Labels = controllerutil.MergeMaps(job.Labels, map[string]string{
+	job.Labels = controllerutil.MergeMaps(job.Labels, controllerutil.ManagedByLabels(), map[string]string{
 		controllerutil.LabelAppKey:     rm.owner.SpecificName(),
 		controllerutil.LabelClusterKey: rm.owner.GetName(),
 		controllerutil.LabelRoleKey:    controllerutil.LabelVersionProbe,
+	})
+	// The operator's Pod cache only holds pods with a known role, so the probe pod must carry one.
+	job.Spec.Template.Labels = controllerutil.MergeMaps(job.Spec.Template.Labels, map[string]string{
+		controllerutil.LabelRoleKey: controllerutil.LabelVersionProbe,
 	})
 
 	specHash, err := controllerutil.DeepHashObject(job.Spec)
