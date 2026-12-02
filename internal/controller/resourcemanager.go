@@ -27,6 +27,8 @@ import (
 // Controller provides access to shared Kubernetes dependencies.
 type Controller interface {
 	GetClient() client.Client
+	// GetAPIReader returns a reader that bypasses the label-filtered cache.
+	GetAPIReader() client.Reader
 	GetScheme() *runtime.Scheme
 	GetRecorder() events.EventRecorder
 }
@@ -79,10 +81,18 @@ func (rm *ResourceManager) ReconcileResource(
 
 	foundResource := resource.DeepCopyObject().(client.Object) //nolint:forcetypeassert // safe cast
 
-	err = rm.ctrl.GetClient().Get(ctx, types.NamespacedName{
-		Namespace: resource.GetNamespace(),
-		Name:      resource.GetName(),
-	}, foundResource)
+	key := types.NamespacedName{Namespace: resource.GetNamespace(), Name: resource.GetName()}
+
+	// The cache only holds objects carrying the operator's selector labels. An object created without
+	// them (e.g. by an older operator version) is invisible to it, so confirm with the API before creating.
+	uncached := false
+
+	err = rm.ctrl.GetClient().Get(ctx, key, foundResource)
+	if k8serrors.IsNotFound(err) {
+		uncached = true
+		err = rm.ctrl.GetAPIReader().Get(ctx, key, foundResource)
+	}
+
 	if err != nil {
 		if !k8serrors.IsNotFound(err) {
 			return false, fmt.Errorf("get %s/%s: %w", kind, resource.GetName(), err)
@@ -94,8 +104,16 @@ func (rm *ResourceManager) ReconcileResource(
 	}
 
 	if util.GetSpecHashFromObject(foundResource) == resourceHash {
-		log.Debug("resource is up to date")
-		return false, nil
+		if !uncached || hasLabels(foundResource, resource.GetLabels()) {
+			log.Debug("resource is up to date")
+			return false, nil
+		}
+
+		// Spec is current; only add the missing labels so the object becomes visible to the cache.
+		log.Info("resource is missing labels, relabeling")
+		foundResource.SetLabels(util.MergeMaps(foundResource.GetLabels(), resource.GetLabels()))
+
+		return false, rm.Update(ctx, foundResource, action)
 	}
 
 	log.Debug("resource changed, diff: " + gcmp.Diff(foundResource, resource, diffFilter(specFields)))
@@ -113,6 +131,17 @@ func (rm *ResourceManager) ReconcileResource(
 	}
 
 	return true, rm.Update(ctx, foundResource, action)
+}
+
+func hasLabels(obj client.Object, want map[string]string) bool {
+	have := obj.GetLabels()
+	for k, v := range want {
+		if have[k] != v {
+			return false
+		}
+	}
+
+	return true
 }
 
 // ReconcileService reconciles a Kubernetes Service resource.
