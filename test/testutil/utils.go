@@ -53,10 +53,6 @@ func Run(cmd *exec.Cmd) ([]byte, error) {
 	dir, _ := GetProjectDir()
 	cmd.Dir = dir
 
-	if err := os.Chdir(cmd.Dir); err != nil {
-		GinkgoWriter.Printf("chdir dir: %s\n", err)
-	}
-
 	cmd.Env = append(os.Environ(), "GO111MODULE=on")
 	command := strings.Join(cmd.Args, " ")
 	GinkgoWriter.Printf("running: %s\n", command)
