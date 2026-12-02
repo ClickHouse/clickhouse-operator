@@ -198,7 +198,9 @@ func (rm *ResourceManager) Update(ctx context.Context, resource client.Object, a
 
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if !first {
-			if err := rm.ctrl.GetClient().Get(ctx, client.ObjectKeyFromObject(fetched), fetched); err != nil {
+			// Read from the API: the cache may be stale on conflict, and objects found through the
+			// ReconcileResource fallback (missing the cache's selector labels) aren't in it at all.
+			if err := rm.ctrl.GetAPIReader().Get(ctx, client.ObjectKeyFromObject(fetched), fetched); err != nil {
 				return fmt.Errorf("get %s/%s: %w", kind, resource.GetName(), err)
 			}
 
