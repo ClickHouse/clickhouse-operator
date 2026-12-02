@@ -196,10 +196,10 @@ func CompleteVersionProbeJob(ctx context.Context, suite TestSuit, namespace, spe
 		pod := &corev1.Pod{
 			Name:      fmt.Sprintf("%s-%s-pod", job.Name, job.UID[:8]),
 			Namespace: namespace,
-			Labels: map[string]string{
+			Labels: controllerutil.MergeMaps(job.Spec.Template.Labels, map[string]string{
 				batchv1.ControllerUidLabel: string(job.UID),
 				batchv1.JobNameLabel:       job.Name,
-			},
+			}),
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{
 					Name:  v1.VersionProbeContainerName,

@@ -62,6 +62,8 @@ func (rm *ResourceManager) ReconcileResource(
 	kind := resource.GetObjectKind().GroupVersionKind().Kind
 	log = log.With("kind", kind, "resource", resource.GetName())
 
+	resource.SetLabels(util.MergeMaps(resource.GetLabels(), util.ManagedByLabels()))
+
 	if err := ctrlruntime.SetControllerReference(rm.owner, resource, rm.ctrl.GetScheme()); err != nil {
 		return false, fmt.Errorf("set %s/%s Ctrl reference: %w", kind, resource.GetName(), err)
 	}
@@ -298,6 +300,8 @@ func (rm *ResourceManager) ReconcileReplicaResources(
 	}
 
 	statefulSet := input.Desired.STS
+	// Only the StatefulSet object itself is labeled: changing the pod template would roll every replica.
+	statefulSet.Labels = util.MergeMaps(statefulSet.Labels, util.ManagedByLabels())
 
 	if err = ctrlruntime.SetControllerReference(rm.owner, statefulSet, rm.ctrl.GetScheme()); err != nil {
 		return nil, fmt.Errorf("set replica StatefulSet controller reference: %w", err)
