@@ -15,6 +15,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -25,6 +26,7 @@ import (
 
 	v1 "github.com/ClickHouse/clickhouse-operator/api/v1alpha1"
 	"github.com/ClickHouse/clickhouse-operator/internal/controller"
+	"github.com/ClickHouse/clickhouse-operator/internal/controller/testutil"
 	util "github.com/ClickHouse/clickhouse-operator/internal/controllerutil"
 	"github.com/ClickHouse/clickhouse-operator/internal/upgrade"
 )
@@ -336,6 +338,42 @@ func mustGet[T client.Object](ctx context.Context, c client.Client, key types.Na
 
 	return result
 }
+
+var _ = Describe("loadQuorumReplicas with a label-filtered cache", func() {
+	It("reads a quorum ConfigMap missing the cluster label from the API", func(ctx context.Context) {
+		_, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		cc, ok := rec.Controller.(*ClusterController)
+		Expect(ok).To(BeTrue())
+
+		api := cc.Client
+		cc.APIReader = api
+		cc.Client = testutil.LabelFilteredClient{
+			Client:   api,
+			Selector: labels.SelectorFromSet(labels.Set{util.LabelClusterKey: rec.Cluster.Name}),
+		}
+
+		// Created by an older operator version, without the cluster label.
+		Expect(api.Create(ctx, &corev1.ConfigMap{
+			Name:      rec.Cluster.QuorumConfigMapName(),
+			Namespace: rec.Cluster.Namespace,
+			Labels:    map[string]string{util.LabelAppKey: rec.Cluster.SpecificName()},
+			Data: map[string]string{QuorumConfigFileName: `keeper_server:
+  raft_configuration:
+    server:
+      - id: "0"
+      - id: "2"
+`},
+		})).To(Succeed())
+
+		replicas, err := rec.loadQuorumReplicas(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(replicas).To(HaveLen(2))
+		Expect(replicas).To(HaveKey(v1.KeeperReplicaID(0)))
+		Expect(replicas).To(HaveKey(v1.KeeperReplicaID(2)))
+	})
+})
 
 func setupReconciler() (util.Logger, *keeperReconciler, context.CancelFunc) {
 	scheme := runtime.NewScheme()
