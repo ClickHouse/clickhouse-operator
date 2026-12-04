@@ -403,6 +403,280 @@ var _ = Describe("Keeper version status", func() {
 	})
 })
 
+var _ = Describe("Multi-cluster Keeper", func() {
+	readySTS := func(cr *v1.KeeperCluster, id v1.KeeperReplicaID, rev string) *appsv1.StatefulSet {
+		sts := &appsv1.StatefulSet{
+			Namespace: cr.Namespace,
+			Name:      cr.StatefulSetNameByReplicaID(id),
+			Annotations: map[string]string{
+				util.AnnotationSpecHash: rev,
+			},
+			Spec: appsv1.StatefulSetSpec{
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							util.AnnotationConfigHash: cr.Status.ConfigurationRevision,
+						},
+					},
+				},
+			},
+			Status: appsv1.StatefulSetStatus{
+				ReadyReplicas: 1,
+			},
+		}
+
+		return sts
+	}
+
+	readyCFG := func(cr *v1.KeeperCluster, id v1.KeeperReplicaID) *corev1.ConfigMap {
+		cm := &corev1.ConfigMap{
+			Namespace: cr.Namespace,
+			Name:      cr.ConfigMapNameByReplicaID(id),
+		}
+		util.AddObjectConfigHash(cm, cr.Status.ConfigurationRevision)
+
+		return cm
+	}
+
+	It("should include externalPeers and offset local replicas in quorum config", func(ctx context.Context) {
+		log, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		rec.Cluster.Spec.Replicas = new(int32(2))
+		rec.Cluster.Spec.ReplicaIDOffset = 3
+		rec.Cluster.Spec.ClusterDomain = "k8s.dc2"
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 0, Host: "test-keeper-0-0.test-keeper-headless.default.svc.k8s.dc1"},
+			{ID: 1, Host: "test-keeper-1-0.test-keeper-headless.default.svc.k8s.dc1", Port: 9234},
+			{ID: 2, Host: "test-keeper-2-0.test-keeper-headless.default.svc.k8s.dc1", Port: 9235},
+		}
+
+		_, err := rec.reconcileQuorumMembership(ctx, log)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.ReplicaState).To(HaveKey(v1.KeeperReplicaID(3)))
+		Expect(rec.ReplicaState).To(HaveKey(v1.KeeperReplicaID(4)))
+		Expect(rec.ReplicaState).To(HaveLen(2))
+
+		quorum := generateQuorumConfig(rec)
+		Expect(quorum).To(Equal(quorumConfig{
+			{ID: "0", Hostname: "test-keeper-0-0.test-keeper-headless.default.svc.k8s.dc1", Port: PortInterserver},
+			{ID: "1", Hostname: "test-keeper-1-0.test-keeper-headless.default.svc.k8s.dc1", Port: 9234},
+			{ID: "2", Hostname: "test-keeper-2-0.test-keeper-headless.default.svc.k8s.dc1", Port: 9235},
+			{ID: "3", Hostname: "test-keeper-3-0.test-keeper-headless.default.svc.k8s.dc2", Port: PortInterserver},
+			{ID: "4", Hostname: "test-keeper-4-0.test-keeper-headless.default.svc.k8s.dc2", Port: PortInterserver},
+		}))
+	})
+
+	It("should ignore external peers in loadQuorumReplicas", func(ctx context.Context) {
+		log, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		rec.Cluster.Spec.Replicas = new(int32(2))
+		rec.Cluster.Spec.ReplicaIDOffset = 3
+		rec.Cluster.Spec.ClusterDomain = "k8s.dc2"
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 0, Host: "test-keeper-0-0.test-keeper-headless.default.svc.k8s.dc1"},
+			{ID: 6, Host: "test-keeper-6-0.test-keeper-headless.default.svc.k8s.dc3"},
+		}
+		rec.ReplicaState = map[v1.KeeperReplicaID]replicaState{
+			3: {},
+			4: {},
+		}
+
+		cm, err := templateQuorumConfig(rec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.GetClient().Create(ctx, cm)).To(Succeed())
+
+		// Even after peer 6 is removed from spec.externalPeers, its non-local hostname must not be treated as a local replica.
+		rec.Cluster.Spec.ExternalPeers = rec.Cluster.Spec.ExternalPeers[:1]
+
+		loaded, err := rec.loadQuorumReplicas(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(loaded).To(HaveKey(v1.KeeperReplicaID(3)))
+		Expect(loaded).To(HaveKey(v1.KeeperReplicaID(4)))
+		Expect(loaded).To(HaveLen(2))
+
+		_ = log
+	})
+
+	It("should treat a single local follower with externalPeers as Ready and scale-allowed when leader is remote", func(ctx context.Context) {
+		log, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		rec.Cluster.Spec.Replicas = new(int32(1))
+		rec.Cluster.Spec.ReplicaIDOffset = 6
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 0, Host: "keeper-0.dc1"},
+			{ID: 1, Host: "keeper-1.dc1"},
+		}
+		rec.revs = controller.RevisionState{
+			ConfigurationRevision: rec.Cluster.Status.ConfigurationRevision,
+			RestartConfigRevision: rec.Cluster.Status.ConfigurationRevision,
+			StatefulSetRevision:   rec.Cluster.Status.StatefulSetRevision,
+		}
+		rec.ReplicaState = map[v1.KeeperReplicaID]replicaState{
+			6: {
+				Status: serverStatus{ServerState: ModeFollower, Version: "25.8.2.1"},
+				ReplicaState: controller.ReplicaState{
+					ReplicaResources: controller.ReplicaResources{
+						STS: readySTS(rec.Cluster, 6, rec.revs.StatefulSetRevision),
+						CFG: readyCFG(rec.Cluster, 6),
+					},
+				},
+			},
+		}
+
+		Expect(rec.checkHorizontalScalingAllowed(ctx, log)).To(Succeed())
+		Expect(rec.HorizontalScaleAllowed).To(BeTrue())
+
+		rec.evaluateReplicaConditions()
+
+		readyCond := meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonClusterReady))
+		Expect(rec.Cluster.Status.ReadyReplicas).To(BeEquivalentTo(1))
+	})
+
+	It("should validate quorum followers against total ensemble size when leader is local", func(ctx context.Context) {
+		log, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		rec.Cluster.Spec.Replicas = new(int32(2))
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 2, Host: "keeper-2.dc2"},
+			{ID: 3, Host: "keeper-3.dc2"},
+			{ID: 4, Host: "keeper-4.dc3"},
+		}
+		rec.revs = controller.RevisionState{
+			ConfigurationRevision: rec.Cluster.Status.ConfigurationRevision,
+			RestartConfigRevision: rec.Cluster.Status.ConfigurationRevision,
+			StatefulSetRevision:   rec.Cluster.Status.StatefulSetRevision,
+		}
+		rec.ReplicaState = map[v1.KeeperReplicaID]replicaState{
+			0: {
+				Status: serverStatus{ServerState: ModeLeader, Followers: 1, Version: "25.8.2.1"},
+				ReplicaState: controller.ReplicaState{
+					ReplicaResources: controller.ReplicaResources{
+						STS: readySTS(rec.Cluster, 0, rec.revs.StatefulSetRevision),
+						CFG: readyCFG(rec.Cluster, 0),
+					},
+				},
+			},
+			1: {
+				Status: serverStatus{ServerState: ModeFollower, Version: "25.8.2.1"},
+				ReplicaState: controller.ReplicaState{
+					ReplicaResources: controller.ReplicaResources{
+						STS: readySTS(rec.Cluster, 1, rec.revs.StatefulSetRevision),
+						CFG: readyCFG(rec.Cluster, 1),
+					},
+				},
+			},
+		}
+
+		// Total ensemble is 5 -> quorum requires at least 2 followers; 1 is not enough.
+		Expect(rec.checkHorizontalScalingAllowed(ctx, log)).To(Succeed())
+		Expect(rec.HorizontalScaleAllowed).To(BeFalse())
+
+		rec.evaluateReplicaConditions()
+		readyCond := meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonNotEnoughFollowers))
+
+		// With all 4 followers connected across DCs, both Ready and ScaleAllowed become True.
+		leader := rec.ReplicaState[0]
+		leader.Status.Followers = 4
+		rec.ReplicaState[0] = leader
+
+		Expect(rec.checkHorizontalScalingAllowed(ctx, log)).To(Succeed())
+		Expect(rec.HorizontalScaleAllowed).To(BeTrue())
+
+		rec.evaluateReplicaConditions()
+		readyCond = meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonClusterReady))
+	})
+
+	It("should require strict Raft majority (N/2 followers) for even-sized multi-cluster ensembles", func() {
+		_, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		rec.revs = controller.RevisionState{
+			ConfigurationRevision: rec.Cluster.Status.ConfigurationRevision,
+			RestartConfigRevision: rec.Cluster.Status.ConfigurationRevision,
+			StatefulSetRevision:   rec.Cluster.Status.StatefulSetRevision,
+		}
+
+		By("requiring 1 follower for a 2-node ensemble (1 local + 1 external)")
+
+		rec.Cluster.Spec.Replicas = new(int32(1))
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 1, Host: "keeper-1.dc2"},
+		}
+		rec.ReplicaState = map[v1.KeeperReplicaID]replicaState{
+			0: {
+				Status: serverStatus{ServerState: ModeLeader, Followers: 0, Version: "25.8.2.1"},
+				ReplicaState: controller.ReplicaState{
+					ReplicaResources: controller.ReplicaResources{
+						STS: readySTS(rec.Cluster, 0, rec.revs.StatefulSetRevision),
+						CFG: readyCFG(rec.Cluster, 0),
+					},
+				},
+			},
+		}
+
+		rec.evaluateReplicaConditions()
+		readyCond := meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonNotEnoughFollowers))
+
+		leader := rec.ReplicaState[0]
+		leader.Status.Followers = 1
+		rec.ReplicaState[0] = leader
+
+		rec.evaluateReplicaConditions()
+		readyCond = meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+
+		By("requiring 2 followers for a 4-node ensemble (2 local + 2 external)")
+
+		rec.Cluster.Spec.Replicas = new(int32(2))
+		rec.Cluster.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 2, Host: "keeper-2.dc2"},
+			{ID: 3, Host: "keeper-3.dc2"},
+		}
+		rec.ReplicaState[0] = replicaState{
+			Status: serverStatus{ServerState: ModeLeader, Followers: 1, Version: "25.8.2.1"},
+			STS:    readySTS(rec.Cluster, 0, rec.revs.StatefulSetRevision),
+			CFG:    readyCFG(rec.Cluster, 0),
+		}
+		rec.ReplicaState[1] = replicaState{
+			Status: serverStatus{ServerState: ModeFollower, Version: "25.8.2.1"},
+			STS:    readySTS(rec.Cluster, 1, rec.revs.StatefulSetRevision),
+			CFG:    readyCFG(rec.Cluster, 1),
+		}
+
+		rec.evaluateReplicaConditions()
+		readyCond = meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal(v1.KeeperConditionReasonNotEnoughFollowers))
+
+		leader = rec.ReplicaState[0]
+		leader.Status.Followers = 2
+		rec.ReplicaState[0] = leader
+
+		rec.evaluateReplicaConditions()
+		readyCond = meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+	})
+})
+
 func mustGet[T client.Object](ctx context.Context, c client.Client, key types.NamespacedName) T {
 	var result T
 

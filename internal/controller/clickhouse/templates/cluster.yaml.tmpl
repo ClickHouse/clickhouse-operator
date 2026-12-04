@@ -23,13 +23,15 @@ remote_servers:
       "@from_env": {{ .ClusterSecretEnv }}
       "@hide_in_preprocessed": true
     shard:
-    {{- $ctx := .}}
-    {{- range $shard, $replicas := .ClusterHosts }}
+    {{- range $shard := .ClusterShards }}
       - internal_replication: true
         replica:
-        {{- range $i, $replica := $replicas }}
-          - host: {{ $replica }}
-            port: {{ $ctx.ManagementPort }}
+        {{- range $replica := $shard.Replicas }}
+          - host: {{ $replica.Host }}
+            port: {{ $replica.Port }}
+            {{- if $replica.Secure }}
+            secure: 1
+            {{- end }}
         {{- end }}
     {{- end }}
 

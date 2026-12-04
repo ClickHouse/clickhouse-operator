@@ -76,6 +76,12 @@ clickhouse:
     # Mutually exclusive with `keeperClusterRef`, exactly one of them must be set.
     # externalKeeper: {}
 
+    # ExternalReplicas lists ClickHouse replicas of the same logical cluster managed outside this Kubernetes cluster
+    # (for example, by another clickhouse-operator instance in a different cluster or region).
+    # The operator includes them in `remote_servers` and preserves their Keeper metadata during cleanup
+    # without creating Kubernetes workloads for them.
+    # externalReplicas: []
+
     # ExternalSecret is an optional reference to an externally-managed Secret containing cluster secrets.
     # The secret must reside in the same namespace as the cluster.
     # externalSecret: {}
@@ -105,11 +111,22 @@ clickhouse:
     # Parameters passed to the ClickHouse pod spec.
     # podTemplate: {}
 
+    # ReplicaIDOffset is the starting replica index within each shard for locally managed replicas.
+    # Set distinct non-overlapping offsets across Kubernetes clusters sharing the same shards
+    # (for example 0, 10, 20 to leave room for independent scaling in each cluster).
+    # Defaults to 0. Cannot be changed after cluster creation.
+    # replicaIDOffset: 0
+
     # Number of replicas in the single shard.
     replicas: 3
 
     # Configuration parameters for ClickHouse server.
     settings: {}
+
+    # ShardIDOffset is the starting shard index for locally managed shards.
+    # Set distinct offsets across Kubernetes clusters when distributing shards across multiple clusters.
+    # Defaults to 0. Cannot be changed after cluster creation.
+    # shardIDOffset: 0
 
     # Number of shards in the cluster.
     shards: 1
@@ -157,6 +174,11 @@ keeper:
     # Specification of persistent storage for ClickHouse Keeper data.
     # dataVolumeClaimSpec: {}
 
+    # ExternalPeers lists Raft peers of the same Keeper ensemble managed outside this Kubernetes cluster
+    # (for example, by another clickhouse-operator instance in a different cluster or region).
+    # The operator includes them in `raft_configuration` without creating Kubernetes workloads for them.
+    # externalPeers: []
+
     # Additional labels that are added to resources.
     # labels: {}
 
@@ -171,7 +193,15 @@ keeper:
     # Parameters passed to the Keeper pod spec.
     # podTemplate: {}
 
-    # Number of replicas in the cluster
+    # ReplicaIDOffset is the starting Raft server ID for locally managed replicas.
+    # Set distinct non-overlapping offsets across Kubernetes clusters participating in the same Keeper ensemble
+    # (for example 0, 10, 20 to leave room for independent scaling in each cluster).
+    # Defaults to 0. Cannot be changed after cluster creation.
+    # replicaIDOffset: 0
+
+    # Number of locally managed replicas in the cluster.
+    # Must be odd (or 0) when `externalPeers` is empty; may be any value from 0 to 15 when `externalPeers` is set,
+    # as long as `replicas + len(externalPeers) <= 15`.
     replicas: 3
 
     # Configuration parameters for ClickHouse Keeper server.

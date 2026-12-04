@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"iter"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,13 +34,38 @@ func (s *KeeperNetworkPolicySpec) Enabled() bool {
 }
 
 // KeeperClusterSpec defines the desired state of KeeperCluster.
+// +kubebuilder:validation:XValidation:rule="(has(self.externalPeers) && size(self.externalPeers) > 0) || !has(self.replicas) || self.replicas == 0 || self.replicas % 2 == 1",message="replicas must be odd (or 0) unless externalPeers is configured"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalPeers) || (has(self.replicas) ? self.replicas : 3) + size(self.externalPeers) <= 15",message="total Keeper ensemble size (replicas + externalPeers) must not exceed 15"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalPeers) || self.externalPeers.all(p, p.id < (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) || p.id >= (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) + (has(self.replicas) ? self.replicas : 3))",message="externalPeers must not collide with locally managed replica IDs"
+// +kubebuilder:validation:XValidation:rule="(has(self.replicaIDOffset) ? self.replicaIDOffset : 0) == (has(oldSelf.replicaIDOffset) ? oldSelf.replicaIDOffset : 0)",message="replicaIDOffset is immutable"
 type KeeperClusterSpec struct {
-	// Number of replicas in the cluster
+	// Number of locally managed replicas in the cluster.
+	// Must be odd (or 0) when `externalPeers` is empty; may be any value from 0 to 15 when `externalPeers` is set,
+	// as long as `replicas + len(externalPeers) <= 15`.
 	// +optional
 	// +kubebuilder:default:=3
-	// +kubebuilder:validation:Enum=0;1;3;5;7;9;11;13;15
+	// +kubebuilder:validation:Enum=0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Replica count"
 	Replicas *int32 `json:"replicas"`
+
+	// ReplicaIDOffset is the starting Raft server ID for locally managed replicas.
+	// Set distinct non-overlapping offsets across Kubernetes clusters participating in the same Keeper ensemble
+	// (for example 0, 10, 20 to leave room for independent scaling in each cluster).
+	// Defaults to 0. Cannot be changed after cluster creation.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
+	ReplicaIDOffset int32 `json:"replicaIDOffset,omitempty"`
+
+	// ExternalPeers lists Raft peers of the same Keeper ensemble managed outside this Kubernetes cluster
+	// (for example, by another clickhouse-operator instance in a different cluster or region).
+	// The operator includes them in `raft_configuration` without creating Kubernetes workloads for them.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=14
+	// +kubebuilder:validation:XValidation:rule="self.all(p, self.exists_one(q, q.id == p.id))",message="externalPeers must not repeat the same id"
+	// +kubebuilder:validation:XValidation:rule="self.all(p, self.exists_one(q, q.host.lowerAscii() == p.host.lowerAscii() && q.port == p.port))",message="externalPeers must not repeat the same host and port"
+	ExternalPeers []ExternalKeeperPeer `json:"externalPeers,omitempty"`
 
 	// Parameters passed to the Keeper pod spec.
 	// +optional
@@ -137,6 +163,37 @@ func (s *KeeperClusterSpec) WithDefaults() {
 	if s.DataVolumeClaimSpec != nil && len(s.DataVolumeClaimSpec.AccessModes) == 0 {
 		s.DataVolumeClaimSpec.AccessModes = []corev1.PersistentVolumeAccessMode{DefaultAccessMode}
 	}
+}
+
+// ExternalKeeperPeer addresses a single Raft peer of a Keeper ensemble managed outside this Kubernetes cluster.
+type ExternalKeeperPeer struct {
+	// ID is the unique Raft server ID of the external peer.
+	// Must not collide with any locally managed replica ID or another external peer ID.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
+	ID int32 `json:"id"`
+
+	// Host is the DNS name or IP address of the external peer reachable from this cluster.
+	// IPv6 addresses must be enclosed in square brackets.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Host string `json:"host"`
+
+	// Port is the Raft inter-server communication port of the external peer.
+	// Defaults to 9234.
+	// +optional
+	// +kubebuilder:default:=9234
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port,omitempty"`
+
+	// ClientPort is the Keeper client port of the external peer, used when a ClickHouseCluster
+	// references this KeeperCluster via keeperClusterRef.
+	// When omitted, defaults to 2181 (or 2281 when TLS is enabled on this KeeperCluster).
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	ClientPort int32 `json:"clientPort,omitempty"`
 }
 
 // KeeperSettings defines ClickHouse Keeper server configuration.
@@ -324,15 +381,37 @@ func (v *KeeperCluster) StatefulSetNameByReplicaID(replicaID KeeperReplicaID) st
 	return v.SpecificResourceName(fmt.Sprintf("%d", replicaID))
 }
 
+// ReplicaIDs returns sequence of KeeperReplicaID for every locally managed replica in the KeeperCluster.
+func (v *KeeperCluster) ReplicaIDs() iter.Seq[KeeperReplicaID] {
+	return func(yield func(KeeperReplicaID) bool) {
+		for i := range v.Replicas() {
+			if !yield(KeeperReplicaID(v.Spec.ReplicaIDOffset + i)) {
+				return
+			}
+		}
+	}
+}
+
+// IsExternalPeer reports whether the given Raft server ID belongs to a configured external peer.
+func (v *KeeperCluster) IsExternalPeer(id KeeperReplicaID) bool {
+	for _, peer := range v.Spec.ExternalPeers {
+		if KeeperReplicaID(peer.ID) == id {
+			return true
+		}
+	}
+
+	return false
+}
+
 // HostnameByID returns domain name for the specific replica to access within Kubernetes cluster.
 func (v *KeeperCluster) HostnameByID(id KeeperReplicaID) string {
 	return formatPodHostname(v.StatefulSetNameByReplicaID(id), v.HeadlessServiceName(), v.Namespace, v.Spec.ClusterDomain)
 }
 
-// Hostnames returns list of domain names for all replicas to access within Kubernetes cluster.
+// Hostnames returns list of domain names for all locally managed replicas to access within Kubernetes cluster.
 func (v *KeeperCluster) Hostnames() []string {
 	hostnames := make([]string, 0, v.Replicas())
-	for id := range KeeperReplicaID(v.Replicas()) {
+	for id := range v.ReplicaIDs() {
 		hostnames = append(hostnames, v.HostnameByID(id))
 	}
 

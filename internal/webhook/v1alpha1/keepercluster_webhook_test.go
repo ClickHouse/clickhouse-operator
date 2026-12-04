@@ -237,5 +237,124 @@ var _ = Describe("KeeperCluster Webhook", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("only one of"))
 		})
+
+		It("Should reject even replicas when externalPeers is empty", func(ctx context.Context) {
+			cluster := chv1.KeeperCluster{
+				ObjectMeta: meta,
+				Spec: chv1.KeeperClusterSpec{
+					Replicas: new(int32(2)),
+				},
+			}
+
+			err := k8sClient.Create(ctx, &cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("must be odd"))
+		})
+
+		It("Should accept even replicas with externalPeers and default peer Raft port", func(ctx context.Context) {
+			cluster := chv1.KeeperCluster{
+				ObjectMeta: meta,
+				Spec: chv1.KeeperClusterSpec{
+					Replicas:        new(int32(2)),
+					ReplicaIDOffset: 3,
+					ClusterDomain:   "k8s.dc2",
+					ExternalPeers: []chv1.ExternalKeeperPeer{
+						{ID: 0, Host: "keeper-0.dc1"},
+						{ID: 1, Host: "keeper-1.dc1", Port: 9234, ClientPort: 2181},
+						{ID: 2, Host: "keeper-2.dc1"},
+					},
+				},
+			}
+
+			Expect(k8sClient.Create(ctx, &cluster)).To(Succeed())
+			deferCleanup(&cluster)
+			Expect(k8sClient.Get(ctx, cluster.NamespacedName(), &cluster)).To(Succeed())
+			Expect(cluster.Spec.ExternalPeers[0].Port).To(BeEquivalentTo(9234))
+		})
+
+		It("Should warn when total multi-cluster Keeper ensemble size is even", func(ctx context.Context) {
+			cluster := chv1.KeeperCluster{
+				ObjectMeta: meta,
+				Spec: chv1.KeeperClusterSpec{
+					Replicas:        new(int32(2)),
+					ReplicaIDOffset: 2,
+					ExternalPeers: []chv1.ExternalKeeperPeer{
+						{ID: 0, Host: "keeper-0.dc1"},
+						{ID: 1, Host: "keeper-1.dc1"},
+					},
+				},
+			}
+
+			Expect(k8sClient.Create(ctx, &cluster)).To(Succeed())
+			deferCleanup(&cluster)
+			Expect(warnings).To(ContainElement(ContainSubstring("total Keeper ensemble size")))
+		})
+
+		It("Should reject externalPeers colliding with local replica IDs or repeating ids/endpoints", func(ctx context.Context) {
+			By("rejecting collision with local replica range")
+
+			cluster := chv1.KeeperCluster{
+				ObjectMeta: meta,
+				Spec: chv1.KeeperClusterSpec{
+					Replicas:        new(int32(3)),
+					ReplicaIDOffset: 3,
+					ExternalPeers: []chv1.ExternalKeeperPeer{
+						{ID: 4, Host: "keeper-4.dc1"},
+					},
+				},
+			}
+			err := k8sClient.Create(ctx, &cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("collide"))
+
+			By("rejecting duplicate peer IDs")
+
+			cluster.Spec.ExternalPeers = []chv1.ExternalKeeperPeer{
+				{ID: 0, Host: "keeper-0.dc1"},
+				{ID: 0, Host: "keeper-1.dc1"},
+			}
+			err = k8sClient.Create(ctx, &cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("externalPeers must not repeat the same id"))
+
+			By("rejecting duplicate peer host and port")
+
+			cluster.Spec.ExternalPeers = []chv1.ExternalKeeperPeer{
+				{ID: 0, Host: "keeper-0.dc1", Port: 9234},
+				{ID: 1, Host: "KEEPER-0.dc1"},
+			}
+			err = k8sClient.Create(ctx, &cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("externalPeers must not repeat the same host and port"))
+
+			By("rejecting total ensemble size above 15")
+
+			cluster.Spec.Replicas = new(int32(14))
+			cluster.Spec.ReplicaIDOffset = 2
+			cluster.Spec.ExternalPeers = []chv1.ExternalKeeperPeer{
+				{ID: 0, Host: "keeper-0.dc1"},
+				{ID: 1, Host: "keeper-1.dc1"},
+			}
+			err = k8sClient.Create(ctx, &cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("must not exceed 15"))
+		})
+
+		It("Should reject changing replicaIDOffset after creation", func(ctx context.Context) {
+			cluster := chv1.KeeperCluster{
+				ObjectMeta: meta,
+				Spec: chv1.KeeperClusterSpec{
+					Replicas:        new(int32(1)),
+					ReplicaIDOffset: 3,
+				},
+			}
+			Expect(k8sClient.Create(ctx, &cluster)).To(Succeed())
+			deferCleanup(&cluster)
+
+			cluster.Spec.ReplicaIDOffset = 6
+			err := k8sClient.Update(ctx, &cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("replicaIDOffset is immutable"))
+		})
 	})
 })

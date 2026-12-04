@@ -824,6 +824,61 @@ spec:
                   volumeName:
                     type: string
                 type: object
+              externalPeers:
+                description: |-
+                  ExternalPeers lists Raft peers of the same Keeper ensemble managed outside this Kubernetes cluster
+                  (for example, by another clickhouse-operator instance in a different cluster or region).
+                  The operator includes them in `raft_configuration` without creating Kubernetes workloads for them.
+                items:
+                  description: ExternalKeeperPeer addresses a single Raft peer of
+                    a Keeper ensemble managed outside this Kubernetes cluster.
+                  properties:
+                    clientPort:
+                      description: |-
+                        ClientPort is the Keeper client port of the external peer, used when a ClickHouseCluster
+                        references this KeeperCluster via keeperClusterRef.
+                        When omitted, defaults to 2181 (or 2281 when TLS is enabled on this KeeperCluster).
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
+                    host:
+                      description: |-
+                        Host is the DNS name or IP address of the external peer reachable from this cluster.
+                        IPv6 addresses must be enclosed in square brackets.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    id:
+                      description: |-
+                        ID is the unique Raft server ID of the external peer.
+                        Must not collide with any locally managed replica ID or another external peer ID.
+                      format: int32
+                      maximum: 10000
+                      minimum: 0
+                      type: integer
+                    port:
+                      default: 9234
+                      description: |-
+                        Port is the Raft inter-server communication port of the external peer.
+                        Defaults to 9234.
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
+                  required:
+                  - host
+                  - id
+                  type: object
+                maxItems: 14
+                type: array
+                x-kubernetes-list-type: atomic
+                x-kubernetes-validations:
+                - message: externalPeers must not repeat the same id
+                  rule: self.all(p, self.exists_one(q, q.id == p.id))
+                - message: externalPeers must not repeat the same host and port
+                  rule: self.all(p, self.exists_one(q, q.host.lowerAscii() == p.host.lowerAscii()
+                    && q.port == p.port))
               labels:
                 additionalProperties:
                   type: string
@@ -3190,18 +3245,38 @@ spec:
                 x-kubernetes-validations:
                 - message: topologyMinDomains requires topologyZoneKey
                   rule: '!has(self.topologyMinDomains) || has(self.topologyZoneKey)'
+              replicaIDOffset:
+                description: |-
+                  ReplicaIDOffset is the starting Raft server ID for locally managed replicas.
+                  Set distinct non-overlapping offsets across Kubernetes clusters participating in the same Keeper ensemble
+                  (for example 0, 10, 20 to leave room for independent scaling in each cluster).
+                  Defaults to 0. Cannot be changed after cluster creation.
+                format: int32
+                maximum: 10000
+                minimum: 0
+                type: integer
               replicas:
                 default: 3
-                description: Number of replicas in the cluster
+                description: |-
+                  Number of locally managed replicas in the cluster.
+                  Must be odd (or 0) when `externalPeers` is empty; may be any value from 0 to 15 when `externalPeers` is set,
+                  as long as `replicas + len(externalPeers) <= 15`.
                 enum:
                 - 0
                 - 1
+                - 2
                 - 3
+                - 4
                 - 5
+                - 6
                 - 7
+                - 8
                 - 9
+                - 10
                 - 11
+                - 12
                 - 13
+                - 14
                 - 15
                 format: int32
                 type: integer
@@ -3605,6 +3680,23 @@ spec:
                     type: object
                 type: object
             type: object
+            x-kubernetes-validations:
+            - message: replicas must be odd (or 0) unless externalPeers is configured
+              rule: (has(self.externalPeers) && size(self.externalPeers) > 0) || !has(self.replicas)
+                || self.replicas == 0 || self.replicas % 2 == 1
+            - message: total Keeper ensemble size (replicas + externalPeers) must
+                not exceed 15
+              rule: '!has(self.externalPeers) || (has(self.replicas) ? self.replicas
+                : 3) + size(self.externalPeers) <= 15'
+            - message: externalPeers must not collide with locally managed replica
+                IDs
+              rule: '!has(self.externalPeers) || self.externalPeers.all(p, p.id <
+                (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) || p.id >=
+                (has(self.replicaIDOffset) ? self.replicaIDOffset : 0) + (has(self.replicas)
+                ? self.replicas : 3))'
+            - message: replicaIDOffset is immutable
+              rule: '(has(self.replicaIDOffset) ? self.replicaIDOffset : 0) == (has(oldSelf.replicaIDOffset)
+                ? oldSelf.replicaIDOffset : 0)'
           status:
             description: KeeperClusterStatus defines the observed state of KeeperCluster.
             properties:
