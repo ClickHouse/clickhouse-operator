@@ -802,11 +802,15 @@ func (r *keeperReconciler) updateReplica(ctx context.Context, log ctrlutil.Logge
 func (r *keeperReconciler) loadQuorumReplicas(ctx context.Context) (map[v1.KeeperReplicaID]struct{}, error) {
 	configMap := corev1.ConfigMap{}
 
-	err := r.GetClient().Get(
-		ctx,
-		types.NamespacedName{Namespace: r.Cluster.Namespace, Name: r.Cluster.QuorumConfigMapName()},
-		&configMap,
-	)
+	key := types.NamespacedName{Namespace: r.Cluster.Namespace, Name: r.Cluster.QuorumConfigMapName()}
+
+	err := r.GetClient().Get(ctx, key, &configMap)
+	if k8serrors.IsNotFound(err) {
+		// A quorum ConfigMap missing the cluster label is invisible to the cache. Treating it as absent
+		// would mean an empty quorum, so confirm with the API.
+		err = r.GetAPIReader().Get(ctx, key, &configMap)
+	}
+
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			return map[v1.KeeperReplicaID]struct{}{}, nil

@@ -376,6 +376,10 @@ func (rm *ResourceManager) buildVersionProbeJob(cfg VersionProbeConfig, revision
 		controllerutil.LabelClusterKey: rm.owner.GetName(),
 		controllerutil.LabelRoleKey:    controllerutil.LabelVersionProbe,
 	})
+	// The operator's Pod cache only holds pods with a known role, so the probe pod must carry one.
+	job.Spec.Template.Labels = controllerutil.MergeMaps(job.Spec.Template.Labels, map[string]string{
+		controllerutil.LabelRoleKey: controllerutil.LabelVersionProbe,
+	})
 
 	specHash, err := controllerutil.DeepHashObject(job.Spec)
 	if err != nil {

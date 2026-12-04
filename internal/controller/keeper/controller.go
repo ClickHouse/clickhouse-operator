@@ -38,6 +38,9 @@ type ClusterController struct {
 	Scheme   *runtime.Scheme
 	Recorder events.EventRecorder
 	Webhook  webhookv1.KeeperClusterWebhook
+
+	// APIReader reads directly from the API server, bypassing the label-filtered cache.
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=clickhouse.com,resources=keeperclusters,verbs=get;list;watch;create;update;patch;delete
@@ -129,6 +132,15 @@ func (cc *ClusterController) GetClient() client.Client {
 	return cc.Client
 }
 
+// GetAPIReader returns a reader that bypasses the cache, defaulting to the Client when unset.
+func (cc *ClusterController) GetAPIReader() client.Reader {
+	if cc.APIReader == nil {
+		return cc.Client
+	}
+
+	return cc.APIReader
+}
+
 // GetScheme returns initialized with the Cluster Scheme.
 func (cc *ClusterController) GetScheme() *runtime.Scheme {
 	return cc.Scheme
@@ -170,6 +182,7 @@ func SetupWithManager(mgr ctrl.Manager, deps chctrl.Dependencies, settings chctr
 
 	keeperController := &ClusterController{
 		Client:       mgr.GetClient(),
+		APIReader:    mgr.GetAPIReader(),
 		Dependencies: deps,
 		Settings:     settings,
 		Scheme:       mgr.GetScheme(),
