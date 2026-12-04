@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 
 from praktika import Artifact, Job
+from ci.jobs.kind_env import K8S_LATEST
 from ci.settings.settings import RunnerLabels
 
 
@@ -62,16 +63,16 @@ GO_ENV_AMD_ARTIFACT = Artifact.Config(
 _COMPAT_E2E_MATRIX = [
     # (name, k8s node image, clickhouse version(s), make target, fetch_tags)
     ("minimal-k8s-all-deploy-methods", "v1.28.15", _CH_LATEST, "test-compat-e2e", False),
-    ("maximal-k8s-all-deploy-methods", "v1.36.1", _CH_LATEST, "test-compat-e2e", False),
-    ("olm-deploy-method", "v1.28.15", _CH_LATEST, "test-compat-e2e-olm", False),
+    ("maximal-k8s-all-deploy-methods", K8S_LATEST, _CH_LATEST, "test-compat-e2e", False),
+    ("olm-deploy-method", K8S_LATEST, _CH_LATEST, "test-compat-e2e-olm", False),
     (
         "supported-clickhouse-compatibility",
-        "v1.30.13",
+        K8S_LATEST,
         f"{_CH_SUPPORTED},{_CH_LATEST}-distroless",
         "test-compat-e2e-manifest",
         False,
     ),
-    ("operator-upgrade", "v1.30.13", _CH_LATEST, "test-compat-e2e-upgrade", True),
+    ("operator-upgrade", K8S_LATEST, _CH_LATEST, "test-compat-e2e-upgrade", True),
 ]
 
 
@@ -88,13 +89,12 @@ def _compat_e2e_command(k8s_image, clickhouse_version, deploy_target, fetch_tags
 
 # Each shard runs the full suite filtered by spec-name hash (test/testutil/sharding.go).
 _E2E_SHARD_TOTAL = 4
-_E2E_K8S_IMAGE = "v1.34.3"
 
 
 def _e2e_command(shard_index):
     return (
         f"E2E_SHARD={shard_index}/{_E2E_SHARD_TOTAL} "
-        f"K8S_IMAGE={_E2E_K8S_IMAGE} "
+        f"K8S_IMAGE={K8S_LATEST} "
         "python3 ci/jobs/e2e.py"
     )
 
