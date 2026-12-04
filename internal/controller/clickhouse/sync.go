@@ -303,7 +303,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 
 		secretExists = false
 	} else {
-		r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+		r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.replicaInitialized, r.connCache)
 	}
 
 	if !r.versionProbe.Completed() {
@@ -335,7 +335,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 	}
 
 	// Create or recreate commander with new credentials
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.replicaInitialized, r.connCache)
 
 	if !secretExists {
 		log.Info("cluster secret not found, creating", "secret", r.Cluster.SecretName())
@@ -396,7 +396,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		r.secret.Data = make(map[string][]byte)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.replicaInitialized, r.connCache)
 
 	if !r.versionProbe.Completed() {
 		log.Info("version probe is not completed yet, skipping external secret validation")
@@ -449,7 +449,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		return chctrl.StepResult{}, fmt.Errorf("fill external secret %q: %w", r.Cluster.SecretName(), err)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.replicaInitialized, r.connCache)
 
 	r.SetCondition(metav1.Condition{
 		Type:   v1.ClickHouseConditionTypeExternalSecretValid,
@@ -924,6 +924,10 @@ func (r *clickhouseReconciler) reconcileNetworkPolicy(ctx context.Context, log c
 	}
 
 	return chctrl.StepContinue(), nil
+}
+
+func (r *clickhouseReconciler) replicaInitialized(id v1.ClickHouseReplicaID) bool {
+	return r.ReplicaState[id].Initialized()
 }
 
 // replicaAddress resolves replicas by Pod IP: cluster DNS serves stale records for a while after a Pod restart.
