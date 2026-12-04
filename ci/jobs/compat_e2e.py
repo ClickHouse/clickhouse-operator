@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Driver for every compat-e2e matrix variant. The 5-way matrix is fanned out in
+Driver for every compat-e2e matrix variant. The 6-way matrix is fanned out in
 ci/workflows/job_configs.py (_COMPAT_E2E_MATRIX + Job.parametrize); each variant
 invokes this script with a different K8S_IMAGE / CLICKHOUSE_VERSION /
 DEPLOY_TARGET:

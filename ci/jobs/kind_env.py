@@ -10,7 +10,9 @@ import os
 import subprocess
 import sys
 
-KIND_VERSION = "v0.32.0"
+KIND_VERSION = "v0.33.0"
+# Default node image of KIND_VERSION; bump both together.
+K8S_LATEST = "v1.37.0"
 # kubectl is not strictly required by the Go test harness (it uses client-go),
 # but several deploy/diagnostic helpers shell out to it.
 KUBECTL_VERSION = "v1.31.1"
