@@ -10,8 +10,60 @@ description: |
 keywords:
   - database
   - clickhouse
+  - keeper
+  - operator
+  - olap
+  - analytics
 maintainers:
   - name: ClickHouse Team
     email: operator@clickhouse.com
 home: https://github.com/ClickHouse/clickhouse-operator
+sources:
+  - https://github.com/ClickHouse/clickhouse-operator
 icon: "https://clickhouse.com/docs/img/clickhouse-operator-logo.svg"
+annotations:
+  artifacthub.io/category: database
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/operator: "true"
+  artifacthub.io/operatorCapabilities: Full Lifecycle
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://clickhouse.com/docs/clickhouse-operator/overview
+    - name: support
+      url: https://github.com/ClickHouse/clickhouse-operator/issues
+  artifacthub.io/recommendations: |
+    - url: https://artifacthub.io/packages/helm/clickhouse-cluster-helm/clickhouse-cluster-helm
+  artifacthub.io/crds: |
+    - kind: ClickHouseCluster
+      version: v1alpha1
+      name: clickhouseclusters.clickhouse.com
+      displayName: ClickHouse Cluster
+      description: A ClickHouse cluster with the requested number of shards and replicas.
+    - kind: KeeperCluster
+      version: v1alpha1
+      name: keeperclusters.clickhouse.com
+      displayName: Keeper Cluster
+      description: A ClickHouse Keeper cluster that ClickHouse uses for coordination.
+  artifacthub.io/crdsExamples: |
+    - apiVersion: clickhouse.com/v1alpha1
+      kind: KeeperCluster
+      metadata:
+        name: sample
+      spec:
+        replicas: 3
+        dataVolumeClaimSpec:
+          resources:
+            requests:
+              storage: 1Gi
+    - apiVersion: clickhouse.com/v1alpha1
+      kind: ClickHouseCluster
+      metadata:
+        name: sample
+      spec:
+        replicas: 2
+        dataVolumeClaimSpec:
+          resources:
+            requests:
+              storage: 1Gi
+        keeperClusterRef:
+          name: sample
