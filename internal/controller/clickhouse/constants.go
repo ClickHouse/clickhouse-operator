@@ -96,6 +96,15 @@ const (
 
 	// terminationGracePeriod covers the query drain, the merge_tree unique parts wait from base.yaml.tmpl and the table shutdown.
 	terminationGracePeriod = 90 * time.Second
+
+	// backupPollInterval is the interval between the checks of a running backup or restore.
+	backupPollInterval = 10 * time.Second
+	// backupWaitInterval is the interval between the checks of the dependencies a backup or restore waits for.
+	backupWaitInterval = 30 * time.Second
+	// statusConflictRequeueInterval is the delay before a backup resource whose status update conflicted is reconciled again.
+	statusConflictRequeueInterval = time.Second
+	// maxMissedScheduleWindow bounds how far back missed scheduled backup runs are looked for.
+	maxMissedScheduleWindow = 7 * 24 * time.Hour
 )
 
 type secretSpec struct {
