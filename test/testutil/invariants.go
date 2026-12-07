@@ -400,7 +400,10 @@ func (g *stsGroup) rollingOrderViolation(
 	}
 
 	notReadyCount := 0
+	updating := false
 	updated := make([]bool, len(items))
+	// reached: no longer at the settled revision; a target superseding an unfinished rollout leaves such replicas.
+	reached := make([]bool, len(items))
 	states := make([]string, 0, len(items))
 
 	for _, item := range items {
@@ -413,7 +416,10 @@ func (g *stsGroup) rollingOrderViolation(
 			notReadyCount++
 		}
 
-		updated[item.index] = controllerutil.GetSpecHashFromObject(item.sts) == stsRev
+		revision := controllerutil.GetSpecHashFromObject(item.sts)
+		updated[item.index] = revision == stsRev
+		reached[item.index] = updated[item.index] || (g.settledRevision != "" && revision != g.settledRevision)
+		updating = updating || !chctrl.ReplicaResources{STS: item.sts}.StatefulSetUpdated()
 		states = append(states,
 			fmt.Sprintf("%s(ready=%t,updated=%t)", item.sts.Name, ready[item.index], updated[item.index]))
 	}
@@ -428,7 +434,7 @@ func (g *stsGroup) rollingOrderViolation(
 	}
 
 	// A fully rolled out and ready group settles the target revision.
-	if allUpdated && notReadyCount == 0 && len(items) == desired {
+	if allUpdated && !updating && notReadyCount == 0 && len(items) == desired {
 		g.settledRevision = stsRev
 		return ""
 	}
@@ -443,9 +449,9 @@ func (g *stsGroup) rollingOrderViolation(
 		// The CR status lags a starting rollout: matches identify not-yet-updated replicas.
 		return ""
 	case !updated[len(updated)-1]:
-		// Fresh target: the highest replica updates first, its event arrives first on the watch stream.
+		// Fresh target: the highest replica updates first and its event arrives first, unless all above are reached.
 		for _, item := range items {
-			if updated[item.index] && g.lastReady[item.index] {
+			if updated[item.index] && g.lastReady[item.index] && slices.Contains(reached[item.index+1:], false) {
 				return fmt.Sprintf("replica %d updated before the highest replica: %s", item.index, strings.Join(states, ", "))
 			}
 		}
@@ -462,9 +468,9 @@ func (g *stsGroup) rollingOrderViolation(
 		}
 	}
 
-	// all replicas above the first updated one must also be updated
+	// all replicas above the first updated one must be reached
 	for i := updatedID + 1; i < len(updated); i++ {
-		if !updated[i] {
+		if !reached[i] {
 			return fmt.Sprintf("replica %d updated before %d", updatedID, i)
 		}
 	}

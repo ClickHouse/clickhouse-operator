@@ -10,10 +10,9 @@ import os
 import subprocess
 import sys
 
-KIND_VERSION = "v0.32.0"
-# kubectl is not strictly required by the Go test harness (it uses client-go),
-# but several deploy/diagnostic helpers shell out to it.
-KUBECTL_VERSION = "v1.31.1"
+KIND_VERSION = "v0.33.0"
+# Default node image of KIND_VERSION; bump both together.
+K8S_LATEST = "v1.37.0"
 INSTALL_DIR = "/usr/local/bin"
 KIND_CONFIG = "ci/kind-cluster.config"
 DEFAULT_CLUSTER = "kind"
@@ -55,9 +54,13 @@ def install_kind(a=None):
     sh("kind version")
 
 
-def install_kubectl(a=None):
+def install_kubectl(node_image=K8S_LATEST, a=None):
+    """Install the kubectl release of the cluster's node image, whose tag is the
+    Kubernetes version: kubectl supports one minor of skew with the API server.
+    kubectl is not strictly required by the Go test harness (it uses client-go),
+    but several deploy/diagnostic helpers shell out to it."""
     a = a or arch()
-    url = f"https://dl.k8s.io/release/{KUBECTL_VERSION}/bin/linux/{a}/kubectl"
+    url = f"https://dl.k8s.io/release/{node_image}/bin/linux/{a}/kubectl"
     sh(f'curl -fsSL "{url}" -o {INSTALL_DIR}/kubectl && chmod +x {INSTALL_DIR}/kubectl')
     sh("kubectl version --client")
 
