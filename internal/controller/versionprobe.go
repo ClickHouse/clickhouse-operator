@@ -376,6 +376,9 @@ func (rm *ResourceManager) buildVersionProbeJob(cfg VersionProbeConfig, revision
 		controllerutil.LabelClusterKey: rm.owner.GetName(),
 		controllerutil.LabelRoleKey:    controllerutil.LabelVersionProbe,
 	})
+	job.Spec.Template.Labels = controllerutil.MergeMaps(job.Spec.Template.Labels, map[string]string{
+		controllerutil.LabelClusterKey: rm.owner.GetName(),
+	})
 
 	specHash, err := controllerutil.DeepHashObject(job.Spec)
 	if err != nil {

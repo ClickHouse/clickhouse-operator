@@ -13,6 +13,7 @@ import (
 	uberzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/client-go/rest"
@@ -32,6 +33,9 @@ const (
 	pollingInterval = testutil.PollInterval
 
 	managerStopTimeout = 30 * time.Second
+
+	// operatorUser is impersonated by the manager so the cluster label policy matches only its requests.
+	operatorUser = "clickhouse-operator"
 )
 
 var (
@@ -123,6 +127,9 @@ var _ = BeforeSuite(func(ctx context.Context) {
 	By("installing the NetworkPolicy controller")
 	Expect(testutil.InstallNetworkPolicyController(ctx)).To(Succeed())
 
+	By("installing the cluster label admission policy")
+	installClusterLabelPolicy(ctx)
+
 	By("setting up the manager")
 
 	settings := app.Settings{
@@ -136,8 +143,11 @@ var _ = BeforeSuite(func(ctx context.Context) {
 		VersionUpdateInterval:   time.Hour,
 	}
 
+	operatorConfig := rest.CopyConfig(config)
+	operatorConfig.Impersonate = rest.ImpersonationConfig{UserName: operatorUser, Groups: []string{"system:masters"}}
+
 	mgr, err := app.New(app.Components{
-		RestConfig: config,
+		RestConfig: operatorConfig,
 		Logger:     zapLogger,
 		Dialer:     podDialer,
 		Fetcher:    &upgrade.StaticFetcher{Releases: supported.Releases},
@@ -215,3 +225,62 @@ var _ = JustAfterEach(func(ctx context.Context) {
 
 	testutil.DumpNamespaceDiagnostics(ctx, env, testutil.TestNamespace(), "report")
 })
+
+// installClusterLabelPolicy denies operator writes of objects and pod templates missing the cluster label.
+func installClusterLabelPolicy(ctx context.Context) {
+	GinkgoHelper()
+
+	rule := func(group string, resources ...string) admissionregistrationv1.NamedRuleWithOperations {
+		return admissionregistrationv1.NamedRuleWithOperations{
+			Operations:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			APIGroups:   []string{group},
+			APIVersions: []string{"*"},
+			Resources:   resources,
+		}
+	}
+
+	hasLabel := func(meta string) string {
+		return fmt.Sprintf("has(%[1]s.labels) && %[2]q in %[1]s.labels", meta, controllerutil.LabelClusterKey)
+	}
+
+	policy := admissionregistrationv1.ValidatingAdmissionPolicy{
+		Name: "operator-cluster-label",
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule("*", "*")},
+				// Secrets and PVCs may be user-provided.
+				ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					rule("", "events", "secrets", "persistentvolumeclaims"),
+					rule("events.k8s.io", "events"),
+				},
+			},
+			MatchConditions: []admissionregistrationv1.MatchCondition{{
+				Name:       "operator",
+				Expression: fmt.Sprintf("request.userInfo.username == %q", operatorUser),
+			}},
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: hasLabel("object.metadata"),
+				Message:    "missing " + controllerutil.LabelClusterKey + " label",
+			}, {
+				Expression: "!has(object.spec) || !has(object.spec.template) || " +
+					"(has(object.spec.template.metadata) && " + hasLabel("object.spec.template.metadata") + ")",
+				Message: "missing " + controllerutil.LabelClusterKey + " label in the pod template",
+			}},
+		},
+	}
+
+	binding := admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		Name: policy.Name,
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        policy.Name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+
+	for _, obj := range []client.Object{&policy, &binding} {
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, obj))).To(Succeed())
+		DeferCleanup(func(ctx context.Context) {
+			Expect(k8sClient.Delete(ctx, obj)).To(Succeed())
+		})
+	}
+}
