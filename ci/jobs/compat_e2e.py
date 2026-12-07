@@ -57,7 +57,7 @@ def main():
             kind_env.sh("git fetch --depth=1 --force origin 'refs/tags/v*:refs/tags/v*'")
         kind_env.require_docker()
         kind_env.install_kind()
-        kind_env.install_kubectl()
+        kind_env.install_kubectl(node_image)
         # Needed by the OLM deploy path; cheap no-ops for the others.
         kind_env.sh("make operator-sdk opm")
         kind_env.create_cluster(node_image)

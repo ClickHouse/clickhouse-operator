@@ -41,7 +41,7 @@ def main():
 
         kind_env.require_docker()
         kind_env.install_kind()
-        kind_env.install_kubectl()
+        kind_env.install_kubectl(node_image)
         kind_env.create_cluster(node_image)
 
         # Run the suite without raising on failure: Ginkgo still writes the JUnit
