@@ -3,3 +3,9 @@ repositoryID: 0bb8d2ba-64a2-4c71-9fac-4db152686131
 owners:
   - name: ClickHouse
     email: artifacthub-admin@clickhouse.com
+# Charts built from every commit on main (X.Y.Z-N.<commit>) are pushed to the same OCI repository as releases.
+# Artifact Hub picks the latest version by semver precedence, so without this rule it shows such a build,
+# and not the latest release, as the default version of the package.
+ignore:
+  - name: clickhouse-operator-helm
+    version: '^\d+\.\d+\.\d+-'
