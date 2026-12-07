@@ -471,6 +471,145 @@ var _ = When("reconciling standalone KeeperCluster resource", Ordered, func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("replicaIDOffset is immutable"))
 	})
+
+	It("should update quorum config when externalPeers are added or removed before followers converge", func(ctx context.Context) {
+		mcCR := &v1.KeeperCluster{
+			Name:      "ext-peers-reconcile",
+			Namespace: "default",
+			Spec: v1.KeeperClusterSpec{
+				Replicas: new(int32(3)),
+			},
+		}
+		Expect(suite.Client.Create(ctx, mcCR)).To(Succeed())
+
+		responses := map[string]string{
+			"10.0.1.0": "zk_server_state\tleader\nzk_followers\t2\nzk_synced_followers\t2\n",
+			"10.0.1.1": "zk_server_state\tfollower\n",
+			"10.0.1.2": "zk_server_state\tfollower\n",
+		}
+		mcController := &ClusterController{
+			Client:   suite.Client,
+			Scheme:   scheme.Scheme,
+			Logger:   suite.Log.Named("keeper-mc"),
+			Recorder: events.NewFakeRecorder(128),
+			Webhook: webhookv1.KeeperClusterWebhook{
+				Log: suite.Log.Named("keeper-webhook"),
+			},
+			Dialer:       fakeDialer(responses),
+			EnablePDB:    true,
+			ResyncPeriod: 30 * time.Second,
+		}
+
+		By("bootstrapping a 3-node local cluster")
+
+		_, err := mcController.Reconcile(ctx, ctrl.Request{NamespacedName: mcCR.NamespacedName()})
+		Expect(err).NotTo(HaveOccurred())
+
+		for id := range mcCR.ReplicaIDs() {
+			var sts appsv1.StatefulSet
+			Expect(suite.Client.Get(ctx, types.NamespacedName{
+				Namespace: mcCR.Namespace,
+				Name:      mcCR.StatefulSetNameByReplicaID(id),
+			}, &sts)).To(Succeed())
+
+			sts.Status.ObservedGeneration = sts.Generation
+			sts.Status.Replicas = 1
+			sts.Status.ReadyReplicas = 1
+			sts.Status.CurrentReplicas = 1
+			sts.Status.UpdatedReplicas = 1
+			sts.Status.CurrentRevision = "rev-1"
+			sts.Status.UpdateRevision = "rev-1"
+			Expect(suite.Client.Status().Update(ctx, &sts)).To(Succeed())
+
+			pod := &corev1.Pod{
+				Name:      sts.Name + "-0",
+				Namespace: mcCR.Namespace,
+				Labels:    replicaLabels(mcCR, id),
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: ContainerName, Image: "clickhouse/clickhouse-keeper:latest"}},
+				},
+			}
+			Expect(suite.Client.Create(ctx, pod)).To(Succeed())
+
+			pod.Status.PodIP = fmt.Sprintf("10.0.1.%d", id)
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			Expect(suite.Client.Status().Update(ctx, pod)).To(Succeed())
+		}
+
+		_, err = mcController.Reconcile(ctx, ctrl.Request{NamespacedName: mcCR.NamespacedName()})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(suite.Client.Get(ctx, mcCR.NamespacedName(), mcCR)).To(Succeed())
+		Expect(meta.IsStatusConditionTrue(mcCR.Status.Conditions, v1.KeeperConditionTypeScaleAllowed)).To(BeTrue())
+		Expect(meta.IsStatusConditionTrue(mcCR.Status.Conditions, v1.ConditionTypeReady)).To(BeTrue())
+
+		By("adding two external peers while the local leader still reports 2 followers")
+
+		mcCR.Spec.ExternalPeers = []v1.ExternalKeeperPeer{
+			{ID: 10, Host: "keeper-10.dc2.example.internal", Port: PortInterserver},
+			{ID: 11, Host: "keeper-11.dc2.example.internal", Port: PortInterserver},
+		}
+		Expect(suite.Client.Update(ctx, mcCR)).To(Succeed())
+
+		res, err := mcController.Reconcile(ctx, ctrl.Request{NamespacedName: mcCR.NamespacedName()})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(suite.Client.Get(ctx, mcCR.NamespacedName(), mcCR)).To(Succeed())
+
+		scaleCond := meta.FindStatusCondition(mcCR.Status.Conditions, v1.KeeperConditionTypeScaleAllowed)
+		Expect(scaleCond).NotTo(BeNil())
+		Expect(scaleCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(scaleCond.Reason).To(Equal(v1.KeeperConditionReasonWaitingFollowers))
+
+		var quorumCM corev1.ConfigMap
+		Expect(suite.Client.Get(ctx, types.NamespacedName{
+			Namespace: mcCR.Namespace,
+			Name:      mcCR.QuorumConfigMapName(),
+		}, &quorumCM)).To(Succeed())
+		Expect(quorumCM.Data[QuorumConfigFileName]).To(ContainSubstring("keeper-10.dc2.example.internal"))
+		Expect(quorumCM.Data[QuorumConfigFileName]).To(ContainSubstring("keeper-11.dc2.example.internal"))
+
+		By("converging once the external peers join and the leader reports 4 followers")
+
+		responses["10.0.1.0"] = "zk_server_state\tleader\nzk_followers\t4\nzk_synced_followers\t4\n"
+
+		_, err = mcController.Reconcile(ctx, ctrl.Request{NamespacedName: mcCR.NamespacedName()})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(suite.Client.Get(ctx, mcCR.NamespacedName(), mcCR)).To(Succeed())
+		Expect(meta.IsStatusConditionTrue(mcCR.Status.Conditions, v1.KeeperConditionTypeScaleAllowed)).To(BeTrue())
+		Expect(meta.IsStatusConditionTrue(mcCR.Status.Conditions, v1.ConditionTypeReady)).To(BeTrue())
+
+		By("removing external peers while the local leader still reports 4 followers")
+
+		mcCR.Spec.ExternalPeers = nil
+		Expect(suite.Client.Update(ctx, mcCR)).To(Succeed())
+
+		res, err = mcController.Reconcile(ctx, ctrl.Request{NamespacedName: mcCR.NamespacedName()})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(suite.Client.Get(ctx, mcCR.NamespacedName(), mcCR)).To(Succeed())
+
+		scaleCond = meta.FindStatusCondition(mcCR.Status.Conditions, v1.KeeperConditionTypeScaleAllowed)
+		Expect(scaleCond).NotTo(BeNil())
+		Expect(scaleCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(scaleCond.Reason).To(Equal(v1.KeeperConditionReasonWaitingFollowers))
+
+		Expect(suite.Client.Get(ctx, types.NamespacedName{
+			Namespace: mcCR.Namespace,
+			Name:      mcCR.QuorumConfigMapName(),
+		}, &quorumCM)).To(Succeed())
+		Expect(quorumCM.Data[QuorumConfigFileName]).NotTo(ContainSubstring("keeper-10.dc2.example.internal"))
+		Expect(quorumCM.Data[QuorumConfigFileName]).NotTo(ContainSubstring("keeper-11.dc2.example.internal"))
+
+		By("converging again once the removed peers leave and the leader reports 2 followers")
+
+		responses["10.0.1.0"] = "zk_server_state\tleader\nzk_followers\t2\nzk_synced_followers\t2\n"
+
+		_, err = mcController.Reconcile(ctx, ctrl.Request{NamespacedName: mcCR.NamespacedName()})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(suite.Client.Get(ctx, mcCR.NamespacedName(), mcCR)).To(Succeed())
+		Expect(meta.IsStatusConditionTrue(mcCR.Status.Conditions, v1.KeeperConditionTypeScaleAllowed)).To(BeTrue())
+		Expect(meta.IsStatusConditionTrue(mcCR.Status.Conditions, v1.ConditionTypeReady)).To(BeTrue())
+	})
 })
 
 var _ = Describe("KeeperClustersForClickHouse", func() {
