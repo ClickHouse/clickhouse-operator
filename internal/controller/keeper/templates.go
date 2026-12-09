@@ -66,7 +66,8 @@ func templateHeadlessService(cr *v1.KeeperCluster) *corev1.Service {
 		Name:       cr.HeadlessServiceName(),
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
-			controllerutil.LabelAppKey: cr.SpecificName(),
+			controllerutil.LabelAppKey:     cr.SpecificName(),
+			controllerutil.LabelClusterKey: cr.Name,
 		}),
 		Annotations: controllerutil.MergeMaps(cr.Spec.Annotations),
 		Spec: corev1.ServiceSpec{
@@ -96,7 +97,8 @@ func templatePodDisruptionBudget(cr *v1.KeeperCluster) *policyv1.PodDisruptionBu
 		Name:       cr.SpecificName(),
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
-			controllerutil.LabelAppKey: cr.SpecificName(),
+			controllerutil.LabelAppKey:     cr.SpecificName(),
+			controllerutil.LabelClusterKey: cr.Name,
 		}),
 		Annotations: controllerutil.MergeMaps(cr.Spec.Annotations),
 		Spec: policyv1.PodDisruptionBudgetSpec{
@@ -151,6 +153,7 @@ func templateQuorumConfig(r *keeperReconciler) (*corev1.ConfigMap, error) {
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
 			controllerutil.LabelAppKey:          cr.SpecificName(),
+			controllerutil.LabelClusterKey:      cr.Name,
 			controllerutil.LabelKeeperReplicaID: controllerutil.LabelKeeperAllReplicas,
 		}),
 		Annotations: cr.Spec.Annotations,
@@ -273,7 +276,9 @@ func templateStatefulSet(cr *v1.KeeperCluster, id v1.KeeperReplicaID, cfgRestart
 
 	spec := appsv1.StatefulSetSpec{
 		Selector: &metav1.LabelSelector{
-			MatchLabels: replicaLabels(cr, id),
+			MatchLabels: controllerutil.MergeMaps(id.Labels(), map[string]string{
+				controllerutil.LabelAppKey: cr.SpecificName(),
+			}),
 		},
 		ServiceName:         cr.HeadlessServiceName(),
 		PodManagementPolicy: appsv1.ParallelPodManagement,
@@ -321,6 +326,8 @@ func templateStatefulSet(cr *v1.KeeperCluster, id v1.KeeperReplicaID, cfgRestart
 func replicaLabels(cr *v1.KeeperCluster, id v1.KeeperReplicaID) map[string]string {
 	labels := id.Labels()
 	labels[controllerutil.LabelAppKey] = cr.SpecificName()
+	labels[controllerutil.LabelClusterKey] = cr.Name
+
 	return labels
 }
 
@@ -705,7 +712,8 @@ func templateNetworkPolicy(cr *v1.KeeperCluster, clickhouseClusters []v1.ClickHo
 		Name:       app,
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
-			controllerutil.LabelAppKey: app,
+			controllerutil.LabelAppKey:     app,
+			controllerutil.LabelClusterKey: cr.Name,
 		}),
 		Annotations: controllerutil.MergeMaps(cr.Spec.Annotations),
 		Spec: networkingv1.NetworkPolicySpec{
