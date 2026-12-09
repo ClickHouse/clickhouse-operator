@@ -1,0 +1,104 @@
+name: Auto release
+on:
+  schedule:
+    # The day after the Dependabot run (.github/dependabot.yml).
+    - cron: '0 6 * * 3'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the release decision, do not tag
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.repository == 'ClickHouse/clickhouse-operator' && github.ref == 'refs/heads/main'
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    outputs:
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide on release
+        id: decide
+        run: |
+          set -euo pipefail
+          last=$(git tag --list "v[0-9]*.[0-9]*.[0-9]*" --sort=-v:refname | head -n1)
+          full=$(make -s print-full-version)
+          tag=${full%%-*}
+          published=$(gh release list --exclude-drafts --limit 20 --json tagName,publishedAt --jq ".[] | select(.tagName == \"$last\") | .publishedAt")
+          if [ -z "$published" ]; then
+            echo "::error::$last has no published GitHub release"
+            exit 1
+          fi
+          if [ "$(git rev-list --count "$last..HEAD")" = 0 ]; then
+            echo "Nothing to release since $last"
+            exit 0
+          fi
+          # Calendar days, so last week's release published after this cron fired still counts as 7 days old.
+          age=$(( ($(date -u +%s -d "$(date -u +%F)") - $(date -u +%s -d "${published%%T*}")) / 86400 ))
+          if [ "$age" -lt 7 ]; then
+            echo "Last release $last is $age days old"
+            exit 0
+          fi
+
+          prs=$(for c in $(git rev-list "$last..HEAD"); do
+            gh api "repos/$GITHUB_REPOSITORY/commits/$c/pulls" \
+              --jq '.[] | select(.merged_at != null) | [.number, .title, ([.labels[].name] | join(","))] | @tsv' || exit 1
+          done | sort -u -n)
+          releasable=$(awk -F'\t' 'tolower($2) !~ /^(test|ci|chore|chores|build|refactor|perf|docs)(\([^)]*\))?!?:/' <<< "$prs")
+          if [ -z "$releasable" ] && git diff --quiet "$last" HEAD -- go.mod Dockerfile; then
+            echo "Only test, ci, chore and docs changes since $last"
+            exit 0
+          fi
+          breaking=$(awk -F'\t' '$2 ~ /^[a-zA-Z]+(\([^)]*\))?!:/ || $3 ~ /(^|,)crd-breaking-change(,|$)/' <<< "$prs")
+          if [ -n "$breaking" ]; then
+            echo "::error::Breaking changes since $last, release manually"
+            echo "$breaking"
+            exit 1
+          fi
+
+          sha=$(git rev-parse HEAD)
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs" --paginate \
+            --jq '.check_runs[] | select(.app.slug == "clickhouse-operator") | "\(.conclusion // "pending") \(.name)"')
+          failed=$(grep -v -E '^(success|skipped|neutral) ' <<< "$runs" || true)
+          if [ -z "$runs" ] || [ -n "$failed" ]; then
+            echo "::error::CI is not green on $sha"
+            echo "${failed:-no check runs}"
+            exit 1
+          fi
+
+          echo "Releasing $tag at $sha"
+          echo "$releasable"
+          git diff --stat "$last" HEAD -- go.mod Dockerfile
+          if [ "$DRY_RUN" != true ]; then
+            echo "version=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: decide
+    if: needs.decide.outputs.version != ''
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/tag-release.yaml
+    with:
+      version: ${{ needs.decide.outputs.version }}
+      publish: true
+    secrets: inherit
