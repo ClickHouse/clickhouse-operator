@@ -176,13 +176,14 @@ type configRevisions struct {
 func getConfigurationRevisions(r *clickhouseReconciler) (configRevisions, error) {
 	reloadable := map[string]string{}
 	restartable := map[string]string{}
+	templateID := v1.ClickHouseReplicaID{ShardID: r.Cluster.Spec.ShardIDOffset, Index: r.Cluster.Spec.ReplicaIDOffset}
 
 	for _, generator := range generators {
 		if !generator.Enabled(r) {
 			continue
 		}
 
-		data, err := generator.Generate(r, v1.ClickHouseReplicaID{})
+		data, err := generator.Generate(r, templateID)
 		if err != nil {
 			return configRevisions{}, fmt.Errorf("generate config file %s: %w", generator.Path(), err)
 		}
@@ -212,7 +213,9 @@ func getConfigurationRevisions(r *clickhouseReconciler) (configRevisions, error)
 }
 
 func getStatefulSetRevision(r *clickhouseReconciler, cfgRestartRevision string) (string, error) {
-	sts, err := templateStatefulSet(r, v1.ClickHouseReplicaID{}, cfgRestartRevision)
+	templateID := v1.ClickHouseReplicaID{ShardID: r.Cluster.Spec.ShardIDOffset, Index: r.Cluster.Spec.ReplicaIDOffset}
+
+	sts, err := templateStatefulSet(r, templateID, cfgRestartRevision)
 	if err != nil {
 		return "", fmt.Errorf("generate template StatefulSet: %w", err)
 	}

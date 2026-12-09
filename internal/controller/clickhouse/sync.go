@@ -252,7 +252,7 @@ func (r *clickhouseReconciler) reconcilePodDisruptionBudget(ctx context.Context,
 	pdbEnabled := r.Cluster.Spec.PodDisruptionBudget.Enabled()
 
 	if pdbEnabled {
-		for shard := range r.Cluster.Shards() {
+		for shard := range r.Cluster.ShardIDs() {
 			pdb := templatePodDisruptionBudget(r.Cluster, shard)
 			if _, err := r.ReconcilePodDisruptionBudget(ctx, log, pdb, v1.EventActionReconciling); err != nil {
 				return chctrl.StepResult{}, fmt.Errorf("reconcile PodDisruptionBudget resource for shard %d: %w", shard, err)
@@ -268,13 +268,13 @@ func (r *clickhouseReconciler) reconcilePodDisruptionBudget(ctx context.Context,
 		}
 
 		for _, pdb := range disruptionBudgets.Items {
-			shardID, err := strconv.Atoi(pdb.Labels[ctrlutil.LabelClickHouseShardID])
+			shardID, err := strconv.ParseInt(pdb.Labels[ctrlutil.LabelClickHouseShardID], 10, 32)
 			if err != nil {
 				log.Warn("failed to get shard ID from PodDisruptionBudget labels", "poddisruptionbudget", pdb.Name, "error", err)
 				continue
 			}
 
-			if !pdbEnabled || shardID >= int(r.Cluster.Shards()) {
+			if !pdbEnabled || r.Cluster.ShardObsolete(int32(shardID)) {
 				log.Info("removing PodDisruptionBudget", "poddisruptionbudget", pdb.Name)
 
 				if err := r.Delete(ctx, &pdb, v1.EventActionReconciling); err != nil {
@@ -303,7 +303,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 
 		secretExists = false
 	} else {
-		r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+		r.initCommander(log)
 	}
 
 	if !r.versionProbe.Completed() {
@@ -335,7 +335,7 @@ func (r *clickhouseReconciler) reconcileClusterSecret(ctx context.Context, log c
 	}
 
 	// Create or recreate commander with new credentials
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.initCommander(log)
 
 	if !secretExists {
 		log.Info("cluster secret not found, creating", "secret", r.Cluster.SecretName())
@@ -396,7 +396,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		r.secret.Data = make(map[string][]byte)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.initCommander(log)
 
 	if !r.versionProbe.Completed() {
 		log.Info("version probe is not completed yet, skipping external secret validation")
@@ -449,7 +449,7 @@ func (r *clickhouseReconciler) reconcileExternalSecret(ctx context.Context, log 
 		return chctrl.StepResult{}, fmt.Errorf("fill external secret %q: %w", r.Cluster.SecretName(), err)
 	}
 
-	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.initCommander(log)
 
 	r.SetCondition(metav1.Condition{
 		Type:   v1.ClickHouseConditionTypeExternalSecretValid,
@@ -688,22 +688,19 @@ func (r *clickhouseReconciler) reconcileClusterRevisions(ctx context.Context, lo
 	}
 
 	var notUpdated, reloadErr, notReloaded []string
-	for shard := range r.Cluster.Shards() {
-		for index := range r.Cluster.Replicas() {
-			id := v1.ClickHouseReplicaID{ShardID: shard, Index: index}
-			replica := r.ReplicaState[id]
+	for id := range r.Cluster.ReplicaIDs() {
+		replica := r.ReplicaState[id]
 
-			if replica.HasDiff(r.revs) || !replica.StatefulSetUpdated() {
-				notUpdated = append(notUpdated, id.String())
-			}
+		if replica.HasDiff(r.revs) || !replica.StatefulSetUpdated() {
+			notUpdated = append(notUpdated, id.String())
+		}
 
-			if replica.ReloadError != nil {
-				reloadErr = append(reloadErr, id.String())
-			}
+		if replica.ReloadError != nil {
+			reloadErr = append(reloadErr, id.String())
+		}
 
-			if !replica.Reloaded(r.revs.ReloadConfigRevision) {
-				notReloaded = append(notReloaded, id.String())
-			}
+		if !replica.Reloaded(r.revs.ReloadConfigRevision) {
+			notReloaded = append(notReloaded, id.String())
 		}
 	}
 
@@ -947,9 +944,9 @@ func (r *clickhouseReconciler) evaluateReplicaConditions() {
 		notReadyShards []int32
 	)
 
-	for shard := range r.Cluster.Shards() {
+	for shard := range r.Cluster.ShardIDs() {
 		hasReady := false
-		for index := range r.Cluster.Replicas() {
+		for index := range r.Cluster.ReplicaIndexes() {
 			id := v1.ClickHouseReplicaID{ShardID: shard, Index: index}
 			replica := r.ReplicaState[id]
 
@@ -1045,4 +1042,36 @@ func (r *clickhouseReconciler) updateReplica(ctx context.Context, log ctrlutil.L
 	}
 
 	return result, nil
+}
+
+func (r *clickhouseReconciler) initCommander(log ctrlutil.Logger) {
+	r.commander = newCommander(log, r.Cluster, &r.secret, r.Dialer, r.replicaAddress, r.connCache)
+	r.commander.caBundleLoader = r.loadCABundle
+}
+
+func (r *clickhouseReconciler) loadCABundle(ctx context.Context) ([]byte, error) {
+	selector := r.Cluster.Spec.Settings.TLS.CABundle
+	if selector == nil {
+		return nil, nil
+	}
+
+	var secret corev1.Secret
+	if err := r.GetClient().Get(ctx, types.NamespacedName{
+		Namespace: r.Cluster.Namespace,
+		Name:      selector.Name,
+	}, &secret); err != nil {
+		return nil, fmt.Errorf("get CA bundle secret %q: %w", selector.Name, err)
+	}
+
+	key := selector.Key
+	if key == "" {
+		key = DefaultCABundleKey
+	}
+
+	data, ok := secret.Data[key]
+	if !ok || len(data) == 0 {
+		return nil, fmt.Errorf("CA bundle secret %q is missing key %q", selector.Name, key)
+	}
+
+	return data, nil
 }

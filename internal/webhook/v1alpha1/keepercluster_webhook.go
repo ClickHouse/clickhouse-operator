@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -66,6 +67,10 @@ func (w *KeeperClusterWebhook) ValidateUpdate(_ context.Context, oldCluster, new
 		errs = append(errs, err)
 	}
 
+	if oldCluster.Spec.ReplicaIDOffset != newCluster.Spec.ReplicaIDOffset {
+		errs = append(errs, errors.New("spec.replicaIDOffset is immutable"))
+	}
+
 	return warns, errors.Join(errs...)
 }
 
@@ -78,8 +83,7 @@ func (w *KeeperClusterWebhook) validateImpl(obj *chv1.KeeperCluster) (admission.
 	w.Log.Debug("Validating spec", "name", obj.Name, "namespace", obj.Namespace)
 
 	var (
-		warns admission.Warnings
-		errs  []error
+		errs []error
 	)
 
 	if err := obj.Spec.PodDisruptionBudget.Validate(); err != nil {
@@ -97,6 +101,79 @@ func (w *KeeperClusterWebhook) validateImpl(obj *chv1.KeeperCluster) (admission.
 
 	if err := obj.Spec.Settings.TLS.Validate(); err != nil {
 		errs = append(errs, err)
+	}
+
+	peerWarns, peerErrs := validateKeeperExternalPeers(obj)
+	warns = append(warns, peerWarns...)
+	errs = append(errs, peerErrs...)
+
+	return warns, errs
+}
+
+func validateKeeperExternalPeers(obj *chv1.KeeperCluster) (admission.Warnings, []error) {
+	var (
+		warns admission.Warnings
+		errs  []error
+	)
+
+	replicas := obj.Replicas()
+	peers := obj.Spec.ExternalPeers
+	offset := obj.Spec.ReplicaIDOffset
+
+	if len(peers) == 0 {
+		if replicas > 0 && replicas%2 == 0 {
+			errs = append(errs, fmt.Errorf("spec.replicas: %d must be odd (or 0) unless spec.externalPeers is configured", replicas))
+		}
+
+		return warns, errs
+	}
+
+	total := int(replicas) + len(peers)
+	if total > internal.KeeperMaxReplicas {
+		errs = append(errs, fmt.Errorf(
+			"total Keeper ensemble size (%d local + %d external = %d) must not exceed %d",
+			replicas, len(peers), total, internal.KeeperMaxReplicas,
+		))
+	} else if replicas > 0 && total%2 == 0 {
+		warns = append(warns, fmt.Sprintf(
+			"total Keeper ensemble size (%d local + %d external = %d) is even; an odd number of Raft voting members is recommended for fault tolerance",
+			replicas, len(peers), total,
+		))
+	}
+
+	type hostPort struct {
+		host string
+		port int32
+	}
+
+	seenIDs := make(map[int32]int, len(peers))
+	seenEndpoints := make(map[hostPort]int, len(peers))
+
+	for i, peer := range peers {
+		if prev, ok := seenIDs[peer.ID]; ok {
+			errs = append(errs, fmt.Errorf("spec.externalPeers[%d].id: %d duplicates spec.externalPeers[%d].id", i, peer.ID, prev))
+		} else {
+			seenIDs[peer.ID] = i
+		}
+
+		if replicas > 0 && peer.ID >= offset && peer.ID < offset+replicas {
+			errs = append(errs, fmt.Errorf(
+				"spec.externalPeers[%d].id: %d collides with locally managed replica IDs [%d..%d]",
+				i, peer.ID, offset, offset+replicas-1,
+			))
+		}
+
+		port := peer.Port
+		if port == 0 {
+			port = internal.KeeperPortInterserver
+		}
+
+		ep := hostPort{host: strings.ToLower(peer.Host), port: port}
+		if prev, ok := seenEndpoints[ep]; ok {
+			errs = append(errs, fmt.Errorf("spec.externalPeers[%d]: %s:%d duplicates spec.externalPeers[%d]", i, peer.Host, port, prev))
+		} else {
+			seenEndpoints[ep] = i
+		}
 	}
 
 	return warns, errs

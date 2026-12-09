@@ -25,6 +25,11 @@ const (
 	ClickHousePortPrometheusScrape = 9363
 	ClickHousePortInterserver      = 9009
 
+	KeeperPortNative       = 2181
+	KeeperPortNativeSecure = 2281
+	KeeperPortInterserver  = 9234
+	KeeperMaxReplicas      = 15
+
 	ClickHousePortNameManagement     = "management"
 	ClickHousePortNameManagementHTTP = "management-http"
 	ClickHousePortNameTCP            = "tcp"

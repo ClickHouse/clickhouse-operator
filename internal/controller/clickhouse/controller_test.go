@@ -971,6 +971,33 @@ var _ = When("reconciling ClickHouseCluster", Ordered, func() {
 		By("checking the dependent was not recreated")
 		Expect(k8serrors.IsNotFound(suite.Client.Get(ctx, stsKey, &sts))).To(BeTrue())
 	})
+
+	It("should reject mutating shardIDOffset and replicaIDOffset via CRD CEL validation", func(ctx context.Context) {
+		immutableCR := &v1.ClickHouseCluster{
+			Name:      "immutable-offset",
+			Namespace: "default",
+			Spec: v1.ClickHouseClusterSpec{
+				Replicas:         new(int32(1)),
+				Shards:           new(int32(1)),
+				ShardIDOffset:    2,
+				ReplicaIDOffset:  10,
+				KeeperClusterRef: &v1.KeeperClusterReference{Name: keeperName},
+			},
+		}
+		Expect(suite.Client.Create(ctx, immutableCR)).To(Succeed())
+
+		updated := immutableCR.DeepCopy()
+		updated.Spec.ShardIDOffset = 3
+		err := suite.Client.Update(ctx, updated)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("shardIDOffset is immutable"))
+
+		updated = immutableCR.DeepCopy()
+		updated.Spec.ReplicaIDOffset = 11
+		err = suite.Client.Update(ctx, updated)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("replicaIDOffset is immutable"))
+	})
 })
 
 var _ = Describe("keeper watch mapping", func() {

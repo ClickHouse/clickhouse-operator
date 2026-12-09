@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"slices"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -50,6 +51,31 @@ var _ = Describe("KeeperCluster", func() {
 			keeper.Spec.ClusterDomain = "internal.corp.example.com"
 			hostname := keeper.HostnameByID(2)
 			Expect(hostname).To(Equal("test-keeper-2-0.test-keeper-headless.test-ns.svc.internal.corp.example.com"))
+		})
+	})
+
+	Describe("ReplicaIDs and ExternalPeers", func() {
+		It("should apply replicaIDOffset to ReplicaIDs and Hostnames", func() {
+			keeper := &KeeperCluster{
+				Name:      "test",
+				Namespace: "test-ns",
+				Spec: KeeperClusterSpec{
+					Replicas:        new(int32(2)),
+					ReplicaIDOffset: 10,
+					ClusterDomain:   "k8s.dc2",
+					ExternalPeers: []ExternalKeeperPeer{
+						{ID: 0, Host: "test-keeper-0-0.test-keeper-headless.test-ns.svc.k8s.dc1"},
+					},
+				},
+			}
+
+			Expect(slices.Collect(keeper.ReplicaIDs())).To(Equal([]KeeperReplicaID{10, 11}))
+			Expect(keeper.Hostnames()).To(Equal([]string{
+				"test-keeper-10-0.test-keeper-headless.test-ns.svc.k8s.dc2",
+				"test-keeper-11-0.test-keeper-headless.test-ns.svc.k8s.dc2",
+			}))
+			Expect(keeper.IsExternalPeer(0)).To(BeTrue())
+			Expect(keeper.IsExternalPeer(10)).To(BeFalse())
 		})
 	})
 })
@@ -180,6 +206,48 @@ var _ = Describe("ClickHouseCluster", func() {
 			res := cluster.SpecificResourceName(suffix)
 			Expect(res).To(HaveLen(maxResourceNameLen), res)
 			Expect(res).To(HaveSuffix(suffix), res)
+		})
+	})
+
+	Describe("Multi-cluster offsets and ExternalReplicas", func() {
+		It("should compute ShardIDs, ReplicaIndexes, ReplicaIDs, and obsolescence with offsets", func() {
+			cluster := &ClickHouseCluster{
+				Name:      "test",
+				Namespace: "test-ns",
+				Spec: ClickHouseClusterSpec{
+					Shards:          new(int32(2)),
+					Replicas:        new(int32(2)),
+					ShardIDOffset:   1,
+					ReplicaIDOffset: 10,
+					ExternalReplicas: []ExternalClickHouseReplica{
+						{Shard: 0, Replica: 0, Host: "ch-dc1-0-0"},
+						{Shard: 1, Replica: 0, Host: "ch-dc1-1-0"},
+					},
+				},
+			}
+
+			Expect(slices.Collect(cluster.ShardIDs())).To(Equal([]int32{1, 2}))
+			Expect(slices.Collect(cluster.ReplicaIndexes())).To(Equal([]int32{10, 11}))
+			Expect(slices.Collect(cluster.ReplicaIDs())).To(Equal([]ClickHouseReplicaID{
+				{ShardID: 1, Index: 10},
+				{ShardID: 1, Index: 11},
+				{ShardID: 2, Index: 10},
+				{ShardID: 2, Index: 11},
+			}))
+
+			Expect(cluster.ShardObsolete(0)).To(BeTrue())
+			Expect(cluster.ShardObsolete(1)).To(BeFalse())
+			Expect(cluster.ShardObsolete(2)).To(BeFalse())
+			Expect(cluster.ShardObsolete(3)).To(BeTrue())
+
+			Expect(cluster.ReplicaObsolete(ClickHouseReplicaID{ShardID: 1, Index: 10})).To(BeFalse())
+			Expect(cluster.ReplicaObsolete(ClickHouseReplicaID{ShardID: 1, Index: 9})).To(BeTrue())
+			Expect(cluster.ReplicaObsolete(ClickHouseReplicaID{ShardID: 1, Index: 12})).To(BeTrue())
+			Expect(cluster.ReplicaObsolete(ClickHouseReplicaID{ShardID: 0, Index: 10})).To(BeTrue())
+
+			Expect(cluster.IsExternalReplica(ClickHouseReplicaID{ShardID: 0, Index: 0})).To(BeTrue())
+			Expect(cluster.IsExternalReplica(ClickHouseReplicaID{ShardID: 1, Index: 0})).To(BeTrue())
+			Expect(cluster.IsExternalReplica(ClickHouseReplicaID{ShardID: 1, Index: 10})).To(BeFalse())
 		})
 	})
 })

@@ -1,6 +1,7 @@
 package clickhouse
 
 import (
+	"context"
 	"errors"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -8,7 +9,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	v1 "github.com/ClickHouse/clickhouse-operator/api/v1alpha1"
 	chctrl "github.com/ClickHouse/clickhouse-operator/internal/controller"
 	ctrlutil "github.com/ClickHouse/clickhouse-operator/internal/controllerutil"
 )
@@ -100,5 +104,71 @@ var _ = Describe("UpdateStage", func() {
 		ctrlutil.AddSpecHashToObject(replica.STS, "next-sts-rev")
 
 		Expect(replica.UpdateStage(rev)).To(Equal(chctrl.StageUpdating))
+	})
+})
+
+var _ = Describe("loadCABundle", func() {
+	newReconciler := func(caBundle *v1.CABundleSelector, objs ...runtime.Object) *clickhouseReconciler {
+		scheme := runtime.NewScheme()
+		Expect(corev1.AddToScheme(scheme)).To(Succeed())
+
+		client := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).Build()
+		cluster := &v1.ClickHouseCluster{
+			Name:      "test",
+			Namespace: "default",
+			Spec: v1.ClickHouseClusterSpec{
+				Settings: v1.ClickHouseSettings{
+					TLS: v1.ClusterTLSSpec{
+						CABundle: caBundle,
+					},
+				},
+			},
+		}
+
+		return &clickhouseReconciler{
+			Controller: &ClusterController{
+				Client: client,
+				Scheme: scheme,
+			},
+			Cluster: cluster,
+		}
+	}
+
+	It("loads the CA bundle from the default key when key is omitted", func(ctx context.Context) {
+		secret := &corev1.Secret{
+			Name: "custom-ca", Namespace: "default",
+			Data: map[string][]byte{DefaultCABundleKey: []byte("ca-pem-data")},
+		}
+		r := newReconciler(&v1.CABundleSelector{Name: "custom-ca"}, secret)
+
+		data, err := r.loadCABundle(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(data).To(Equal([]byte("ca-pem-data")))
+	})
+
+	It("loads the CA bundle from a custom key", func(ctx context.Context) {
+		secret := &corev1.Secret{
+			Name: "custom-ca", Namespace: "default",
+			Data: map[string][]byte{"root.pem": []byte("custom-pem-data")},
+		}
+		r := newReconciler(&v1.CABundleSelector{Name: "custom-ca", Key: "root.pem"}, secret)
+
+		data, err := r.loadCABundle(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(data).To(Equal([]byte("custom-pem-data")))
+	})
+
+	It("returns an error when the secret or key is missing", func(ctx context.Context) {
+		rMissingSecret := newReconciler(&v1.CABundleSelector{Name: "missing-ca"})
+		_, err := rMissingSecret.loadCABundle(ctx)
+		Expect(err).To(MatchError(ContainSubstring(`get CA bundle secret "missing-ca"`)))
+
+		secret := &corev1.Secret{
+			Name: "custom-ca", Namespace: "default",
+			Data: map[string][]byte{"other.crt": []byte("data")},
+		}
+		rMissingKey := newReconciler(&v1.CABundleSelector{Name: "custom-ca", Key: "ca.crt"}, secret)
+		_, err = rMissingKey.loadCABundle(ctx)
+		Expect(err).To(MatchError(ContainSubstring(`missing key "ca.crt"`)))
 	})
 })

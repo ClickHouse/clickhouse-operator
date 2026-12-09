@@ -548,6 +548,96 @@ var _ = Describe("ClickHouseCluster Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("spec.additionalPorts[0].name"))
 			Expect(err.Error()).To(ContainSubstring("reserved"))
 		})
+
+		It("Should accept valid multi-cluster offsets and externalReplicas and default port/TLS", func(ctx context.Context) {
+			cluster := chCluster.DeepCopy()
+			cluster.Spec.Shards = new(int32(1))
+			cluster.Spec.Replicas = new(int32(1))
+			cluster.Spec.ReplicaIDOffset = 1
+			cluster.Spec.ExternalSecret = &chv1.ExternalSecret{Name: "shared-secret"}
+			cluster.Spec.ExternalReplicas = []chv1.ExternalClickHouseReplica{
+				{Shard: 0, Replica: 0, Host: "ch-internal-0-0.ns.svc.k8s.dc1"},
+				{Shard: 1, Replica: 0, Host: "ch-internal-1-0.ns.svc.k8s.dc1", Port: 9440, TLS: chv1.ExternalReplicaTLSEnabled},
+			}
+
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(k8sClient.Get(ctx, cluster.NamespacedName(), cluster)).To(Succeed())
+			Expect(cluster.Spec.ExternalReplicas[0].Port).To(BeEquivalentTo(9001))
+			Expect(cluster.Spec.ExternalReplicas[0].TLS).To(Equal(chv1.ExternalReplicaTLSDisabled))
+			Expect(warnings).NotTo(ContainElement(ContainSubstring("without .spec.externalSecret")))
+		})
+
+		It("Should warn when externalReplicas is set without externalSecret", func(ctx context.Context) {
+			cluster := chCluster.DeepCopy()
+			cluster.Spec.Shards = new(int32(1))
+			cluster.Spec.Replicas = new(int32(1))
+			cluster.Spec.ReplicaIDOffset = 1
+			cluster.Spec.ExternalReplicas = []chv1.ExternalClickHouseReplica{
+				{Shard: 0, Replica: 0, Host: "ch-internal-0-0.ns.svc.k8s.dc1"},
+			}
+
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(warnings).To(ContainElement(ContainSubstring("without .spec.externalSecret")))
+		})
+
+		It("Should reject colliding or duplicate externalReplicas", func(ctx context.Context) {
+			By("rejecting collision with local shard and replica")
+
+			cluster := chCluster.DeepCopy()
+			cluster.Spec.Shards = new(int32(1))
+			cluster.Spec.Replicas = new(int32(2))
+			cluster.Spec.ShardIDOffset = 1
+			cluster.Spec.ReplicaIDOffset = 2
+			cluster.Spec.ExternalReplicas = []chv1.ExternalClickHouseReplica{
+				{Shard: 1, Replica: 3, Host: "ch-internal-1-3.ns.svc.k8s.dc1"},
+			}
+
+			err := k8sClient.Create(ctx, cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("collide"))
+
+			By("rejecting duplicate shard and replica")
+
+			cluster.Spec.ExternalReplicas = []chv1.ExternalClickHouseReplica{
+				{Shard: 0, Replica: 0, Host: "ch-0.dc1"},
+				{Shard: 0, Replica: 0, Host: "ch-1.dc1"},
+			}
+			err = k8sClient.Create(ctx, cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("externalReplicas must not repeat the same shard and replica"))
+
+			By("rejecting duplicate host and port")
+
+			cluster.Spec.ExternalReplicas = []chv1.ExternalClickHouseReplica{
+				{Shard: 0, Replica: 0, Host: "ch-0.dc1", Port: 9001},
+				{Shard: 0, Replica: 1, Host: "CH-0.dc1"},
+			}
+			err = k8sClient.Create(ctx, cluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("duplicates"))
+		})
+
+		It("Should reject changing shardIDOffset or replicaIDOffset after creation", func(ctx context.Context) {
+			cluster := chCluster.DeepCopy()
+			cluster.Spec.ShardIDOffset = 1
+			cluster.Spec.ReplicaIDOffset = 2
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+
+			updated := cluster.DeepCopy()
+			updated.Spec.ShardIDOffset = 2
+			err := k8sClient.Update(ctx, updated)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("shardIDOffset is immutable"))
+
+			updated = cluster.DeepCopy()
+			updated.Spec.ReplicaIDOffset = 3
+			err = k8sClient.Update(ctx, updated)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("replicaIDOffset is immutable"))
+		})
 	})
 
 	Context("When validating additionalVolumeClaimTemplates (JBOD)", func() {

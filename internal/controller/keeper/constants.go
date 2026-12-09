@@ -7,10 +7,10 @@ import (
 )
 
 const (
-	PortNative           = 2181
-	PortNativeSecure     = 2281
+	PortNative           = internal.KeeperPortNative
+	PortNativeSecure     = internal.KeeperPortNativeSecure
 	PortPrometheusScrape = 9090
-	PortInterserver      = 9234
+	PortInterserver      = internal.KeeperPortInterserver
 	PortHTTPControl      = 9123
 
 	PortNameNative           = "keeper"

@@ -168,17 +168,25 @@ func templateQuorumConfig(r *keeperReconciler) (*corev1.ConfigMap, error) {
 }
 
 func generateQuorumConfig(r *keeperReconciler) quorumConfig {
-	hostnamesByID := map[v1.KeeperReplicaID]string{}
+	quorumConfig := make(quorumConfig, 0, len(r.ReplicaState)+len(r.Cluster.Spec.ExternalPeers))
 	for id := range r.ReplicaState {
-		hostnamesByID[id] = r.Cluster.HostnameByID(id)
-	}
-
-	quorumConfig := make(quorumConfig, 0, len(hostnamesByID))
-	for id, hostname := range hostnamesByID {
 		quorumConfig = append(quorumConfig, serverConfig{
 			ID:       strconv.FormatInt(int64(id), 10),
-			Hostname: hostname,
+			Hostname: r.Cluster.HostnameByID(id),
 			Port:     PortInterserver,
+		})
+	}
+
+	for _, peer := range r.Cluster.Spec.ExternalPeers {
+		port := uint16(PortInterserver)
+		if peer.Port > 0 {
+			port = uint16(peer.Port) //nolint:gosec // Port is validated to [1, 65535].
+		}
+
+		quorumConfig = append(quorumConfig, serverConfig{
+			ID:       strconv.FormatInt(int64(peer.ID), 10),
+			Hostname: peer.Host,
+			Port:     port,
 		})
 	}
 
@@ -216,7 +224,7 @@ type keeperServer struct {
 }
 
 func getConfigurationRevision(cr *v1.KeeperCluster) (string, error) {
-	cfg, err := generateConfigForSingleReplica(cr, 0)
+	cfg, err := generateConfigForSingleReplica(cr, v1.KeeperReplicaID(cr.Spec.ReplicaIDOffset))
 	if err != nil {
 		return "", fmt.Errorf("generate template configuration: %w", err)
 	}
@@ -230,7 +238,7 @@ func getConfigurationRevision(cr *v1.KeeperCluster) (string, error) {
 }
 
 func getStatefulSetRevision(cr *v1.KeeperCluster, cfgRestartRevision string) (string, error) {
-	sts, err := templateStatefulSet(cr, 0, cfgRestartRevision)
+	sts, err := templateStatefulSet(cr, v1.KeeperReplicaID(cr.Spec.ReplicaIDOffset), cfgRestartRevision)
 	if err != nil {
 		return "", fmt.Errorf("generate template StatefulSet: %w", err)
 	}
