@@ -2,6 +2,8 @@ package clickhouse
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -141,6 +143,7 @@ var _ = Describe("schema sync steps", func() {
 		r := reconciler(true, map[v1.ClickHouseReplicaID]replicaState{joining: replica(false)}, schemaSyncResult{
 			defaultDBReplicated:    map[v1.ClickHouseReplicaID]bool{joining: true},
 			databasesSynced:        map[v1.ClickHouseReplicaID]bool{joining: true},
+			restoreErrors:          map[v1.ClickHouseReplicaID]error{joining: errors.New("restore replica of default.t: readonly")},
 			staleReplicasCleanedUp: true,
 		})
 		r.reachableReplicas = []v1.ClickHouseReplicaID{joining}
@@ -151,5 +154,16 @@ var _ = Describe("schema sync steps", func() {
 		cond := meta.FindStatusCondition(r.Cluster.Status.Conditions, v1.ClickHouseConditionTypeSchemaInSync)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Reason).To(Equal(v1.ClickHouseConditionReplicaRestorePending))
+		Expect(cond.Message).To(ContainSubstring(joining.String() + " (restore replica of default.t: readonly)"))
+
+		By("truncating a restore error that does not fit a condition message")
+
+		r.schemaSync.restoreErrors[joining] = errors.New(strings.Repeat("x", 64*1024))
+		_, err = r.reconcileSyncCondition(ctx, log)
+		Expect(err).NotTo(HaveOccurred())
+
+		cond = meta.FindStatusCondition(r.Cluster.Status.Conditions, v1.ClickHouseConditionTypeSchemaInSync)
+		Expect(cond).NotTo(BeNil())
+		Expect(len(cond.Message)).To(BeNumerically("<=", 32*1024))
 	})
 })

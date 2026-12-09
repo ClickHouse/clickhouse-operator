@@ -85,7 +85,7 @@ kubectl get clickhousecluster sample -o yaml | sed -n '/conditions:/,/^[^ ]/p'
 | `SchemaInSync` | `ReplicasInSync` | Databases exist on all replicas and stale metadata is cleaned up |
 | `SchemaInSync` | `DatabasesNotCreated` | The operator has not finished creating databases on the new replicas |
 | `SchemaInSync` | `ReplicasNotCleanedUp` | Stale replica metadata from a scale down is not yet removed |
-| `SchemaInSync` | `ReplicaRestorePending` | A joining replica is being re-registered in Keeper or is catching up on the replicated schema |
+| `SchemaInSync` | `ReplicaRestorePending` | A joining replica is being re-registered in Keeper or is catching up on the replicated schema; the message names the error of a failing restore |
 | `SchemaInSync` | `SchemaSyncDisabled` | `enableDatabaseSync` is `false` |
 | `Ready` | `AllShardsReady` | Every shard has a ready replica |
 | `Ready` | `SomeShardsNotReady` | At least one shard has no ready replica |

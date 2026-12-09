@@ -21,6 +21,7 @@ type schemaSyncResult struct {
 	defaultDBReplicated map[v1.ClickHouseReplicaID]bool
 	databasesSynced     map[v1.ClickHouseReplicaID]bool
 	restored            map[v1.ClickHouseReplicaID]bool
+	restoreErrors       map[v1.ClickHouseReplicaID]error
 
 	admissionFailed bool
 
@@ -110,9 +111,13 @@ func (r *clickhouseReconciler) restoreReplicas(ctx context.Context, log ctrlutil
 	})
 
 	r.schemaSync.restored = map[v1.ClickHouseReplicaID]bool{}
+	r.schemaSync.restoreErrors = map[v1.ClickHouseReplicaID]error{}
+
 	for id, result := range res {
 		if result.Err != nil {
 			log.Warn("failed to restore replica registration", "replica_id", id, "error", result.Err)
+			r.schemaSync.restoreErrors[id] = result.Err
+
 			continue
 		}
 
@@ -288,9 +293,16 @@ func (r *clickhouseReconciler) reconcileSyncCondition(_ context.Context, _ ctrlu
 	}
 
 	for id, synced := range r.schemaSync.databasesSynced {
-		if synced && !r.schemaSync.restored[id] {
-			restorePendingIDs = append(restorePendingIDs, id.String())
+		if !synced || r.schemaSync.restored[id] {
+			continue
 		}
+
+		pending := id.String()
+		if err := r.schemaSync.restoreErrors[id]; err != nil {
+			pending += " (" + err.Error() + ")"
+		}
+
+		restorePendingIDs = append(restorePendingIDs, pending)
 	}
 
 	allReplicasReachable := len(r.reachableReplicas) == len(r.ReplicaState)
