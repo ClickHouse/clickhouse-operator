@@ -27,8 +27,6 @@ import (
 // Controller provides access to shared Kubernetes dependencies.
 type Controller interface {
 	GetClient() client.Client
-	// GetAPIReader returns a reader that bypasses the label-filtered cache.
-	GetAPIReader() client.Reader
 	GetScheme() *runtime.Scheme
 	GetRecorder() events.EventRecorder
 }
@@ -81,18 +79,10 @@ func (rm *ResourceManager) ReconcileResource(
 
 	foundResource := resource.DeepCopyObject().(client.Object) //nolint:forcetypeassert // safe cast
 
-	key := types.NamespacedName{Namespace: resource.GetNamespace(), Name: resource.GetName()}
-
-	// The cache only holds objects carrying the operator's selector labels. An object created without
-	// them (e.g. by an older operator version) is invisible to it, so confirm with the API before creating.
-	uncached := false
-
-	err = rm.ctrl.GetClient().Get(ctx, key, foundResource)
-	if k8serrors.IsNotFound(err) {
-		uncached = true
-		err = rm.ctrl.GetAPIReader().Get(ctx, key, foundResource)
-	}
-
+	err = rm.ctrl.GetClient().Get(ctx, types.NamespacedName{
+		Namespace: resource.GetNamespace(),
+		Name:      resource.GetName(),
+	}, foundResource)
 	if err != nil {
 		if !k8serrors.IsNotFound(err) {
 			return false, fmt.Errorf("get %s/%s: %w", kind, resource.GetName(), err)
@@ -104,16 +94,8 @@ func (rm *ResourceManager) ReconcileResource(
 	}
 
 	if util.GetSpecHashFromObject(foundResource) == resourceHash {
-		if !uncached || hasLabels(foundResource, resource.GetLabels()) {
-			log.Debug("resource is up to date")
-			return false, nil
-		}
-
-		// Spec is current; only add the missing labels so the object becomes visible to the cache.
-		log.Info("resource is missing labels, relabeling")
-		foundResource.SetLabels(util.MergeMaps(foundResource.GetLabels(), resource.GetLabels()))
-
-		return false, rm.Update(ctx, foundResource, action)
+		log.Debug("resource is up to date")
+		return false, nil
 	}
 
 	log.Debug("resource changed, diff: " + gcmp.Diff(foundResource, resource, diffFilter(specFields)))
@@ -131,17 +113,6 @@ func (rm *ResourceManager) ReconcileResource(
 	}
 
 	return true, rm.Update(ctx, foundResource, action)
-}
-
-func hasLabels(obj client.Object, want map[string]string) bool {
-	have := obj.GetLabels()
-	for k, v := range want {
-		if have[k] != v {
-			return false
-		}
-	}
-
-	return true
 }
 
 // ReconcileService reconciles a Kubernetes Service resource.
@@ -198,9 +169,7 @@ func (rm *ResourceManager) Update(ctx context.Context, resource client.Object, a
 
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if !first {
-			// Read from the API: the cache may be stale on conflict, and objects found through the
-			// ReconcileResource fallback (missing the cache's selector labels) aren't in it at all.
-			if err := rm.ctrl.GetAPIReader().Get(ctx, client.ObjectKeyFromObject(fetched), fetched); err != nil {
+			if err := rm.ctrl.GetClient().Get(ctx, client.ObjectKeyFromObject(fetched), fetched); err != nil {
 				return fmt.Errorf("get %s/%s: %w", kind, resource.GetName(), err)
 			}
 
@@ -440,13 +409,33 @@ func diffFilter(specFields []string) gcmp.Option {
 	}, gcmp.Ignore())
 }
 
+// ListReplicaOption configures ListReplicaResources.
+type ListReplicaOption func(*listReplicaOptions)
+
+type listReplicaOptions struct {
+	includeTerminating bool
+}
+
+// IncludeTerminating makes ListReplicaResources keep the resources that are being deleted.
+func IncludeTerminating() ListReplicaOption {
+	return func(o *listReplicaOptions) {
+		o.includeTerminating = true
+	}
+}
+
 // ListReplicaResources lists the resources for replicas and maps them to replica IDs using the provided labelToID function.
 // Resources without replica labels are skipped silently, resources with invalid replica labels are skipped with a warning.
+// Resources that are being deleted are skipped unless IncludeTerminating is passed.
 func (rm *ResourceManager) ListReplicaResources[
 	ID comparable,
 	Res client.Object,
 	RList client.ObjectList,
-](ctx context.Context, log util.Logger, labelToID func(map[string]string) (ID, error)) (map[ID]Res, error) {
+](ctx context.Context, log util.Logger, labelToID func(map[string]string) (ID, error), opts ...ListReplicaOption) (map[ID]Res, error) {
+	var options listReplicaOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	list, ok := reflect.TypeAssert[RList](reflect.New(reflect.TypeFor[RList]().Elem()))
 	if !ok {
 		return nil, fmt.Errorf("ListReplicaResources: unsupported RList type %T", list)
@@ -467,7 +456,7 @@ func (rm *ResourceManager) ListReplicaResources[
 			return nil, fmt.Errorf("not compatible list item type: %s", items.Index(i).Addr().Type().Name())
 		}
 
-		if !item.GetDeletionTimestamp().IsZero() {
+		if !options.includeTerminating && !item.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 

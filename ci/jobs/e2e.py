@@ -12,7 +12,7 @@ spec name to a shard, so no pre-computed plan is needed.
 
 Env:
   E2E_SHARD   "index/total" for the Go harness, e.g. "2/4" (passed to `make`)
-  K8S_IMAGE   Kind node image tag (default v1.34.3)
+  K8S_IMAGE   Kind node image tag (default kind_env.K8S_LATEST)
 
 Reporting: Ginkgo writes report/junit-report.xml; we parse it into a praktika
 Result with one sub-result per spec (ci/jobs/junit_result.py) and complete_job()
@@ -31,18 +31,17 @@ from ci.jobs.junit_result import build_job_result  # noqa: E402
 from praktika.result import Result  # noqa: E402
 from praktika.utils import Utils  # noqa: E402
 
-DEFAULT_K8S_IMAGE = "v1.34.3"
 REPORT_DIR = "test/e2e/report"
 
 
 def main():
     sw = Utils.Stopwatch()
     try:
-        node_image = os.environ.get("K8S_IMAGE") or DEFAULT_K8S_IMAGE
+        node_image = os.environ.get("K8S_IMAGE") or kind_env.K8S_LATEST
 
         kind_env.require_docker()
         kind_env.install_kind()
-        kind_env.install_kubectl()
+        kind_env.install_kubectl(node_image)
         kind_env.create_cluster(node_image)
 
         # Run the suite without raising on failure: Ginkgo still writes the JUnit

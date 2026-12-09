@@ -38,8 +38,6 @@ type ClusterController struct {
 	chctrl.Dependencies
 	chctrl.Settings
 
-	// APIReader reads directly from the API server, bypassing the label-filtered cache.
-	APIReader client.Reader
 	Scheme    *runtime.Scheme
 	Recorder  events.EventRecorder
 	Webhook   webhookv1.ClickHouseClusterWebhook
@@ -151,15 +149,6 @@ func (cc *ClusterController) GetClient() client.Client {
 	return cc.Client
 }
 
-// GetAPIReader returns a reader that bypasses the cache, defaulting to the Client when unset.
-func (cc *ClusterController) GetAPIReader() client.Reader {
-	if cc.APIReader == nil {
-		return cc.Client
-	}
-
-	return cc.APIReader
-}
-
 // GetScheme returns initialized with the Cluster Scheme.
 func (cc *ClusterController) GetScheme() *runtime.Scheme {
 	return cc.Scheme
@@ -187,7 +176,6 @@ func SetupWithManager(mgr ctrl.Manager, deps chctrl.Dependencies, settings chctr
 
 	clickhouseController := &ClusterController{
 		Client:       mgr.GetClient(),
-		APIReader:    mgr.GetAPIReader(),
 		Dependencies: deps,
 		Settings:     settings,
 		Scheme:       mgr.GetScheme(),

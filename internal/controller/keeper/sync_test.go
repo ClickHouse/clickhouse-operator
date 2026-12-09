@@ -15,7 +15,6 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -26,7 +25,6 @@ import (
 
 	v1 "github.com/ClickHouse/clickhouse-operator/api/v1alpha1"
 	"github.com/ClickHouse/clickhouse-operator/internal/controller"
-	"github.com/ClickHouse/clickhouse-operator/internal/controller/testutil"
 	util "github.com/ClickHouse/clickhouse-operator/internal/controllerutil"
 	"github.com/ClickHouse/clickhouse-operator/internal/upgrade"
 )
@@ -198,6 +196,35 @@ var _ = Describe("UpdateReplica", Ordered, func() {
 	})
 })
 
+var _ = Describe("ReplicaResources", func() {
+	It("should not update an outdated leader reporting unsynced followers", func(ctx context.Context) {
+		log, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		_, err := rec.reconcileClusterRevisions(ctx, log)
+		Expect(err).ToNot(HaveOccurred())
+
+		id := v1.KeeperReplicaID(0)
+		_, err = rec.updateReplica(ctx, log, id)
+		Expect(err).ToNot(HaveOccurred())
+
+		stsKey := types.NamespacedName{Namespace: rec.Cluster.Namespace, Name: rec.Cluster.StatefulSetNameByReplicaID(id)}
+		sts := mustGet[*appsv1.StatefulSet](ctx, rec.GetClient(), stsKey)
+		sts.Status.ObservedGeneration = sts.Generation
+		rec.ReplicaState[id] = replicaState{
+			STS:    sts,
+			Status: serverStatus{ServerState: ModeLeader, Followers: 2, SyncedFollowers: 1},
+		}
+
+		revision := rec.revs.StatefulSetRevision
+		rec.revs.StatefulSetRevision = "sts-v2"
+
+		_, err = rec.reconcileReplicaResources(ctx, log)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(util.GetSpecHashFromObject(mustGet[*appsv1.StatefulSet](ctx, rec.GetClient(), stsKey))).To(Equal(revision))
+	})
+})
+
 var _ = Describe("ActiveReplicaStatus", func() {
 	It("should probe replicas at their Pod IP", func(ctx context.Context) {
 		log, rec, cancelEvents := setupReconciler()
@@ -229,6 +256,78 @@ var _ = Describe("ActiveReplicaStatus", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dialed).To(ConsistOf(net.JoinHostPort("10.1.2.3", strconv.Itoa(PortNative))))
 	})
+
+	It("should not be ready while scaled to zero with a replica StatefulSet left", func(ctx context.Context) {
+		log, rec, cancelEvents := setupReconciler()
+		defer cancelEvents()
+
+		rec.Cluster.Spec.Replicas = new(int32(0))
+
+		id := v1.KeeperReplicaID(0)
+		Expect(rec.GetClient().Create(ctx, &appsv1.StatefulSet{
+			Namespace: rec.Cluster.Namespace,
+			Name:      rec.Cluster.StatefulSetNameByReplicaID(id),
+			Labels:    util.MergeMaps(id.Labels(), map[string]string{util.LabelAppKey: rec.Cluster.SpecificName()}),
+		})).To(Succeed())
+
+		result, err := rec.reconcileActiveReplicaStatus(ctx, log)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+
+		ready := meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeReady)
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Reason).To(Equal(v1.ConditionReasonScalingDown))
+	})
+})
+
+var _ = Describe("UpdateStage", func() {
+	var rev controller.RevisionState
+
+	BeforeEach(func() {
+		rev = controller.RevisionState{
+			StatefulSetRevision:   "sts-rev",
+			ConfigurationRevision: "cfg-rev",
+			RestartConfigRevision: "restart-rev",
+		}
+	})
+
+	leader := func(followers, synced int) replicaState {
+		sts := &appsv1.StatefulSet{
+			Generation: 1,
+			Spec: appsv1.StatefulSetSpec{
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{util.AnnotationConfigHash: rev.RestartConfigRevision},
+					},
+				},
+			},
+			Status: appsv1.StatefulSetStatus{ObservedGeneration: 1, ReadyReplicas: 1},
+		}
+		util.AddSpecHashToObject(sts, rev.StatefulSetRevision)
+
+		cfg := &corev1.ConfigMap{}
+		util.AddObjectConfigHash(cfg, rev.ConfigurationRevision)
+
+		return replicaState{
+			STS: sts, CFG: cfg,
+			Status: serverStatus{ServerState: ModeLeader, Followers: followers, SyncedFollowers: synced},
+		}
+	}
+
+	It("should report UpToDate for a leader with synced followers", func() {
+		Expect(leader(2, 2).UpdateStage(rev, 3)).To(Equal(controller.StageUpToDate))
+	})
+
+	It("should report NotReadyUpToDate for a leader with a follower catching up", func() {
+		Expect(leader(2, 1).UpdateStage(rev, 3)).To(Equal(controller.StageNotReadyUpToDate))
+	})
+
+	It("should report NotReadyUpToDate for an outdated leader with a follower catching up", func() {
+		replica := leader(2, 1)
+		util.AddSpecHashToObject(replica.STS, "next-sts-rev")
+
+		Expect(replica.UpdateStage(rev, 3)).To(Equal(controller.StageNotReadyUpToDate))
+	})
 })
 
 var _ = Describe("Keeper version status", func() {
@@ -241,7 +340,7 @@ var _ = Describe("Keeper version status", func() {
 			1: {Status: serverStatus{Version: "25.8.2.1"}},
 		}
 
-		rec.evaluateReplicaConditions()
+		rec.evaluateReplicaConditions(len(rec.ReplicaState))
 
 		Expect(rec.Cluster.Status.Version).To(Equal("25.8.2.1"))
 		cond := meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeVersionInSync)
@@ -260,7 +359,7 @@ var _ = Describe("Keeper version status", func() {
 			1: {Status: serverStatus{Version: "25.10.2.5"}},
 		}
 
-		rec.evaluateReplicaConditions()
+		rec.evaluateReplicaConditions(len(rec.ReplicaState))
 
 		Expect(rec.Cluster.Status.Version).To(Equal("25.10.2.5"))
 	})
@@ -274,7 +373,7 @@ var _ = Describe("Keeper version status", func() {
 			0: {Status: serverStatus{}},
 		}
 
-		rec.evaluateReplicaConditions()
+		rec.evaluateReplicaConditions(len(rec.ReplicaState))
 
 		Expect(rec.Cluster.Status.Version).To(Equal("25.8.2.1"))
 		cond := meta.FindStatusCondition(rec.Cluster.Status.Conditions, v1.ConditionTypeVersionInSync)
@@ -310,7 +409,7 @@ var _ = Describe("Keeper version status", func() {
 
 		Eventually(updater.GetReleasesData).ShouldNot(BeNil())
 
-		rec.evaluateReplicaConditions()
+		rec.evaluateReplicaConditions(len(rec.ReplicaState))
 
 		Expect(rec.Cluster.Status.Version).To(Equal("25.8.2.1"))
 
@@ -338,42 +437,6 @@ func mustGet[T client.Object](ctx context.Context, c client.Client, key types.Na
 
 	return result
 }
-
-var _ = Describe("loadQuorumReplicas with a label-filtered cache", func() {
-	It("reads a quorum ConfigMap missing the cluster label from the API", func(ctx context.Context) {
-		_, rec, cancelEvents := setupReconciler()
-		defer cancelEvents()
-
-		cc, ok := rec.Controller.(*ClusterController)
-		Expect(ok).To(BeTrue())
-
-		api := cc.Client
-		cc.APIReader = api
-		cc.Client = testutil.LabelFilteredClient{
-			Client:   api,
-			Selector: labels.SelectorFromSet(labels.Set{util.LabelClusterKey: rec.Cluster.Name}),
-		}
-
-		// Created by an older operator version, without the cluster label.
-		Expect(api.Create(ctx, &corev1.ConfigMap{
-			Name:      rec.Cluster.QuorumConfigMapName(),
-			Namespace: rec.Cluster.Namespace,
-			Labels:    map[string]string{util.LabelAppKey: rec.Cluster.SpecificName()},
-			Data: map[string]string{QuorumConfigFileName: `keeper_server:
-  raft_configuration:
-    server:
-      - id: "0"
-      - id: "2"
-`},
-		})).To(Succeed())
-
-		replicas, err := rec.loadQuorumReplicas(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(replicas).To(HaveLen(2))
-		Expect(replicas).To(HaveKey(v1.KeeperReplicaID(0)))
-		Expect(replicas).To(HaveKey(v1.KeeperReplicaID(2)))
-	})
-})
 
 func setupReconciler() (util.Logger, *keeperReconciler, context.CancelFunc) {
 	scheme := runtime.NewScheme()

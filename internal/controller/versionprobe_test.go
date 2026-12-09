@@ -302,19 +302,11 @@ func setupProbeTest() (ResourceManager, controllerutil.Logger) {
 // fakeController implements the Controller interface for unit tests.
 type fakeController struct {
 	client   client.Client
-	reader   client.Reader
 	scheme   *runtime.Scheme
 	recorder events.EventRecorder
 }
 
-func (f *fakeController) GetClient() client.Client { return f.client }
-func (f *fakeController) GetAPIReader() client.Reader {
-	if f.reader != nil {
-		return f.reader
-	}
-
-	return f.client
-}
+func (f *fakeController) GetClient() client.Client          { return f.client }
 func (f *fakeController) GetScheme() *runtime.Scheme        { return f.scheme }
 func (f *fakeController) GetRecorder() events.EventRecorder { return f.recorder }
 

@@ -13,8 +13,22 @@ keywords:
   - database
   - clickhouse
   - keeper
+  - olap
+  - analytics
 maintainers:
   - name: ClickHouse Team
     email: operator@clickhouse.com
 home: https://github.com/ClickHouse/clickhouse-operator
+sources:
+  - https://github.com/ClickHouse/clickhouse-operator
 icon: "https://clickhouse.com/docs/img/clickhouse-operator-logo.svg"
+annotations:
+  artifacthub.io/category: database
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://clickhouse.com/docs/clickhouse-operator/overview
+    - name: support
+      url: https://github.com/ClickHouse/clickhouse-operator/issues
+  artifacthub.io/recommendations: |
+    - url: https://artifacthub.io/packages/helm/clickhouse-operator/clickhouse-operator-helm

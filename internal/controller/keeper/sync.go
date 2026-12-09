@@ -64,6 +64,11 @@ func (r replicaState) UpdateStage(rev chctrl.RevisionState, replicaCount int) ch
 		return chctrl.StageUpdating
 	}
 
+	// Checked before HasDiff: an outdated leader must also block restarting the next replica.
+	if r.Status.SyncedFollowers < r.Status.Followers {
+		return chctrl.StageNotReadyUpToDate
+	}
+
 	if r.HasDiff(rev) {
 		return chctrl.StageHasDiff
 	}
@@ -213,11 +218,6 @@ func (r *keeperReconciler) reconcileClusterRevisions(_ context.Context, log ctrl
 }
 
 func (r *keeperReconciler) reconcileActiveReplicaStatus(ctx context.Context, log ctrlutil.Logger) (chctrl.StepResult, error) {
-	if r.Cluster.Replicas() == 0 {
-		log.Debug("keeper replicaState count is zero")
-		return chctrl.StepContinue(), nil
-	}
-
 	statefulSets, err := r.ListReplicaResources[v1.KeeperReplicaID, *appsv1.StatefulSet, *appsv1.StatefulSetList](ctx, log, v1.KeeperReplicaIDFromLabels)
 	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("list StatefulSets: %w", err)
@@ -228,14 +228,18 @@ func (r *keeperReconciler) reconcileActiveReplicaStatus(ctx context.Context, log
 		return chctrl.StepResult{}, fmt.Errorf("list ConfigMaps: %w", err)
 	}
 
-	pods, err := r.ListReplicaResources[v1.KeeperReplicaID, *corev1.Pod, *corev1.PodList](ctx, log, v1.KeeperReplicaIDFromLabels)
+	pods, err := r.ListReplicaResources[v1.KeeperReplicaID, *corev1.Pod, *corev1.PodList](ctx, log, v1.KeeperReplicaIDFromLabels, chctrl.IncludeTerminating())
 	if err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("list Pods: %w", err)
 	}
 
 	execResults := ctrlutil.ExecuteParallel(ctx, slices.Collect(maps.Keys(statefulSets)), func(ctx context.Context, id v1.KeeperReplicaID) (replicaState, error) {
 		sts := statefulSets[id]
+
 		pod := pods[id]
+		if pod != nil && pod.DeletionTimestamp != nil {
+			pod = nil
+		}
 
 		startupErr := chctrl.PodStartupError(pod)
 
@@ -294,9 +298,21 @@ func (r *keeperReconciler) reconcileActiveReplicaStatus(ctx context.Context, log
 		return chctrl.StepResult{}, err
 	}
 
-	r.evaluateReplicaConditions()
+	replicasLeft := len(pods)
+	for id := range statefulSets {
+		if _, ok := pods[id]; !ok {
+			replicasLeft++
+		}
+	}
+
+	r.evaluateReplicaConditions(replicasLeft)
 
 	if !r.HorizontalScaleAllowed {
+		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
+	}
+
+	// Pods are not watched, poll until the last replica is gone.
+	if r.Cluster.Replicas() == 0 && replicasLeft > 0 {
 		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
 	}
 
@@ -339,7 +355,12 @@ func (r *keeperReconciler) reconcileQuorumMembership(_ context.Context, log ctrl
 	// Scale to zero replica count could be applied without checks.
 	if requestedReplicas == 0 && activeReplicas > 0 {
 		log.Debug("deleting all replicas", "replicas", slices.Collect(maps.Keys(r.ReplicaState)))
-		r.SetCondition(metav1.Condition{Type: v1.ConditionTypeClusterSizeAligned, Status: metav1.ConditionTrue, Reason: v1.ConditionReasonUpToDate, Message: ""})
+		r.SetCondition(chctrl.ClusterSizeCondition(activeReplicas, requestedReplicas), chctrl.EventSpec{
+			Type:    corev1.EventTypeNormal,
+			Reason:  v1.EventReasonHorizontalScaleStarted,
+			Action:  v1.EventActionScaling,
+			Message: fmt.Sprintf("Cluster scale down is started: current replicas %d, requested %d", activeReplicas, requestedReplicas),
+		})
 		r.GetRecorder().Eventf(r.Cluster, nil, corev1.EventTypeNormal, v1.EventReasonReplicaDeleted, v1.EventActionScaling,
 			"Cluster scaled to 0 nodes, removing all %d replicas", len(r.ReplicaState))
 		r.ReplicaState = map[v1.KeeperReplicaID]replicaState{}
@@ -416,13 +437,13 @@ func (r *keeperReconciler) reconcileQuorumMembership(_ context.Context, log ctrl
 func (r *keeperReconciler) reconcilePodDisruptionBudget(ctx context.Context, log ctrlutil.Logger) (chctrl.StepResult, error) {
 	if !r.Cluster.Spec.PodDisruptionBudget.Ignored() {
 		pdb := templatePodDisruptionBudget(r.Cluster)
-		if r.Cluster.Spec.PodDisruptionBudget.Enabled() {
+		if r.Cluster.Spec.PodDisruptionBudget.Enabled() && r.Cluster.Replicas() > 0 {
 			if _, err := r.ReconcilePodDisruptionBudget(ctx, log, pdb, v1.EventActionReconciling); err != nil {
 				return chctrl.StepResult{}, fmt.Errorf("reconcile PodDisruptionBudget resource: %w", err)
 			}
 		} else {
 			if err := r.Delete(ctx, pdb, v1.EventActionReconciling); err != nil {
-				return chctrl.StepResult{}, fmt.Errorf("delete disabled PodDisruptionBudget resource: %w", err)
+				return chctrl.StepResult{}, fmt.Errorf("delete PodDisruptionBudget resource: %w", err)
 			}
 		}
 	}
@@ -434,6 +455,11 @@ func (r *keeperReconciler) reconcileCommonResources(ctx context.Context, log ctr
 	service := templateHeadlessService(r.Cluster)
 	if _, err := r.ReconcileService(ctx, log, service, v1.EventActionReconciling); err != nil {
 		return chctrl.StepResult{}, fmt.Errorf("reconcile service resource: %w", err)
+	}
+
+	// Keep the last quorum membership while scaled to zero.
+	if r.Cluster.Replicas() == 0 {
+		return chctrl.StepContinue(), nil
 	}
 
 	configMap, err := templateQuorumConfig(r)
@@ -511,7 +537,11 @@ func (r *keeperReconciler) reconcileReplicaResources(ctx context.Context, log ct
 	case chctrl.StageUpToDate:
 		log.Info("all replicas are up to date")
 		return chctrl.StepContinue(), nil
-	case chctrl.StageNotReadyUpToDate, chctrl.StageUpdating:
+	case chctrl.StageNotReadyUpToDate:
+		// A leader waiting for its followers to sync may have pending changes that must not apply yet.
+		log.Info("waiting for updated replicas to become ready", "replicas", replicasInStatus, "priority", highestStage.String())
+		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
+	case chctrl.StageUpdating:
 		log.Info("waiting for updated replicas to become ready", "replicas", replicasInStatus, "priority", highestStage.String())
 
 		requeueAfter = chctrl.RequeueProbePoll
@@ -588,7 +618,7 @@ func (r *keeperReconciler) reconcileCleanUp(ctx context.Context, log ctrlutil.Lo
 	return chctrl.StepContinue(), nil
 }
 
-func (r *keeperReconciler) evaluateReplicaConditions() {
+func (r *keeperReconciler) evaluateReplicaConditions(replicasLeft int) {
 	var (
 		notReadyIDs, notUpdatedIDs []string
 		startupErrors              = map[string]string{}
@@ -636,6 +666,13 @@ func (r *keeperReconciler) evaluateReplicaConditions() {
 
 	if len(notUpdatedIDs) == 0 && exists == int(r.Cluster.Replicas()) {
 		r.Cluster.Status.CurrentRevision = r.Cluster.Status.UpdateRevision
+	}
+
+	if r.Cluster.Replicas() == 0 {
+		cond, events := chctrl.ScaledToZeroCondition(replicasLeft)
+		r.SetCondition(cond, events...)
+
+		return
 	}
 
 	var (
@@ -722,6 +759,11 @@ func (r *keeperReconciler) evaluateVersionConditions(isUpdating bool) {
 		}
 	}
 
+	// Keep reporting the last observed version while no replicas run.
+	if observedVersion == "" && r.Cluster.Replicas() == 0 {
+		observedVersion = r.Cluster.Status.Version
+	}
+
 	if observedVersion == "" {
 		r.SetCondition(metav1.Condition{
 			Type:    v1.ConditionTypeVersionInSync,
@@ -793,15 +835,11 @@ func (r *keeperReconciler) updateReplica(ctx context.Context, log ctrlutil.Logge
 func (r *keeperReconciler) loadQuorumReplicas(ctx context.Context) (map[v1.KeeperReplicaID]struct{}, error) {
 	configMap := corev1.ConfigMap{}
 
-	key := types.NamespacedName{Namespace: r.Cluster.Namespace, Name: r.Cluster.QuorumConfigMapName()}
-
-	err := r.GetClient().Get(ctx, key, &configMap)
-	if k8serrors.IsNotFound(err) {
-		// A quorum ConfigMap missing the cluster label is invisible to the cache. Treating it as absent
-		// would mean an empty quorum, so confirm with the API.
-		err = r.GetAPIReader().Get(ctx, key, &configMap)
-	}
-
+	err := r.GetClient().Get(
+		ctx,
+		types.NamespacedName{Namespace: r.Cluster.Namespace, Name: r.Cluster.QuorumConfigMapName()},
+		&configMap,
+	)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			return map[v1.KeeperReplicaID]struct{}{}, nil
@@ -843,8 +881,8 @@ func (r *keeperReconciler) checkHorizontalScalingAllowed(_ context.Context, _ ct
 		leaderMode = ModeStandalone
 	}
 
-	// Allow any scaling from 0 replicas
-	if activeReplicas == 0 {
+	// Allow any scaling from or to 0 replicas
+	if activeReplicas == 0 || r.Cluster.Replicas() == 0 {
 		r.HorizontalScaleAllowed = true
 		r.SetCondition(metav1.Condition{
 			Type:    v1.KeeperConditionTypeScaleAllowed,

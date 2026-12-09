@@ -66,8 +66,9 @@ func templateHeadlessService(cr *v1.KeeperCluster) *corev1.Service {
 		Name:       cr.HeadlessServiceName(),
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
-			controllerutil.LabelAppKey: cr.SpecificName(),
-		}, clusterLabels(cr)),
+			controllerutil.LabelAppKey:     cr.SpecificName(),
+			controllerutil.LabelClusterKey: cr.Name,
+		}),
 		Annotations: controllerutil.MergeMaps(cr.Spec.Annotations),
 		Spec: corev1.ServiceSpec{
 			Ports:     ports,
@@ -96,8 +97,9 @@ func templatePodDisruptionBudget(cr *v1.KeeperCluster) *policyv1.PodDisruptionBu
 		Name:       cr.SpecificName(),
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
-			controllerutil.LabelAppKey: cr.SpecificName(),
-		}, clusterLabels(cr)),
+			controllerutil.LabelAppKey:     cr.SpecificName(),
+			controllerutil.LabelClusterKey: cr.Name,
+		}),
 		Annotations: controllerutil.MergeMaps(cr.Spec.Annotations),
 		Spec: policyv1.PodDisruptionBudgetSpec{
 			Selector: &metav1.LabelSelector{
@@ -151,8 +153,9 @@ func templateQuorumConfig(r *keeperReconciler) (*corev1.ConfigMap, error) {
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
 			controllerutil.LabelAppKey:          cr.SpecificName(),
+			controllerutil.LabelClusterKey:      cr.Name,
 			controllerutil.LabelKeeperReplicaID: controllerutil.LabelKeeperAllReplicas,
-		}, clusterLabels(cr)),
+		}),
 		Annotations: cr.Spec.Annotations,
 		Data: map[string]string{
 			QuorumConfigFileName: string(rawConfig),
@@ -253,7 +256,7 @@ func templateConfigMap(cr *v1.KeeperCluster, id v1.KeeperReplicaID) (*corev1.Con
 		APIVersion:  "v1",
 		Name:        cr.ConfigMapNameByReplicaID(id),
 		Namespace:   cr.Namespace,
-		Labels:      controllerutil.MergeMaps(cr.Spec.Labels, replicaLabels(cr, id), clusterLabels(cr)),
+		Labels:      controllerutil.MergeMaps(cr.Spec.Labels, replicaLabels(cr, id)),
 		Annotations: cr.Spec.Annotations,
 		Data:        cfg,
 	}, nil
@@ -273,7 +276,9 @@ func templateStatefulSet(cr *v1.KeeperCluster, id v1.KeeperReplicaID, cfgRestart
 
 	spec := appsv1.StatefulSetSpec{
 		Selector: &metav1.LabelSelector{
-			MatchLabels: replicaLabels(cr, id),
+			MatchLabels: controllerutil.MergeMaps(id.Labels(), map[string]string{
+				controllerutil.LabelAppKey: cr.SpecificName(),
+			}),
 		},
 		ServiceName:         cr.HeadlessServiceName(),
 		PodManagementPolicy: appsv1.ParallelPodManagement,
@@ -318,15 +323,11 @@ func templateStatefulSet(cr *v1.KeeperCluster, id v1.KeeperReplicaID, cfgRestart
 	}, nil
 }
 
-// clusterLabels identifies objects belonging to the cluster. Not part of replicaLabels, which is
-// used as the StatefulSet selector and therefore immutable.
-func clusterLabels(cr *v1.KeeperCluster) map[string]string {
-	return map[string]string{controllerutil.LabelClusterKey: cr.Name}
-}
-
 func replicaLabels(cr *v1.KeeperCluster, id v1.KeeperReplicaID) map[string]string {
 	labels := id.Labels()
 	labels[controllerutil.LabelAppKey] = cr.SpecificName()
+	labels[controllerutil.LabelClusterKey] = cr.Name
+
 	return labels
 }
 
@@ -711,8 +712,9 @@ func templateNetworkPolicy(cr *v1.KeeperCluster, clickhouseClusters []v1.ClickHo
 		Name:       app,
 		Namespace:  cr.Namespace,
 		Labels: controllerutil.MergeMaps(cr.Spec.Labels, map[string]string{
-			controllerutil.LabelAppKey: app,
-		}, clusterLabels(cr)),
+			controllerutil.LabelAppKey:     app,
+			controllerutil.LabelClusterKey: cr.Name,
+		}),
 		Annotations: controllerutil.MergeMaps(cr.Spec.Annotations),
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: podLabels},
