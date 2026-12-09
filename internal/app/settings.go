@@ -18,6 +18,7 @@ type Settings struct {
 	EnableWebhooks             bool          `env:"ENABLE_WEBHOOKS, default=true"`
 	EnablePDB                  bool          `env:"ENABLE_PDB, default=true"`
 	EnableNetworkPolicy        bool          `env:"ENABLE_NETWORK_POLICY, default=true"`
+	EnableFilteredCache        bool          `env:"ENABLE_FILTERED_CACHE, default=true"`
 	WatchNamespace             []string      `env:"WATCH_NAMESPACE"`
 	ResyncPeriod               time.Duration `env:"RESYNC_PERIOD, default=30s"`
 	ObserveInterval            time.Duration `env:"OBSERVE_INTERVAL, default=15s"`

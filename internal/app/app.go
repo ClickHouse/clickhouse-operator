@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -27,9 +26,6 @@ import (
 	"github.com/ClickHouse/clickhouse-operator/internal/upgrade"
 	whchv1 "github.com/ClickHouse/clickhouse-operator/internal/webhook/v1alpha1"
 )
-
-// Upper bound for labeling resources created by older operator versions at startup.
-const migrationTimeout = 2 * time.Minute
 
 // Below the deployment's terminationGracePeriodSeconds so the post-drain lease release still happens before SIGKILL.
 const shutdownTimeout = 8 * time.Second
@@ -111,11 +107,9 @@ func New(components Components, settings Settings) (ctrl.Manager, error) {
 		GracefulShutdownTimeout:       &timeout,
 	}
 
-	mgrOptions.Cache.ByObject = cacheByObject()
-	mgrOptions.Client.Cache = &client.CacheOptions{DisableFor: uncachedObjects()}
-
-	if err := migrateLegacyLabels(components, settings); err != nil {
-		return nil, err
+	if settings.EnableFilteredCache {
+		mgrOptions.Cache.ByObject = cacheByObject()
+		mgrOptions.Client.Cache = &client.CacheOptions{DisableFor: uncachedObjects()}
 	}
 
 	if len(settings.WatchNamespace) > 0 {
@@ -191,21 +185,4 @@ func New(components Components, settings Settings) (ctrl.Manager, error) {
 	}
 
 	return mgr, nil
-}
-
-// migrateLegacyLabels labels resources created by older operator versions using a direct, uncached client.
-func migrateLegacyLabels(components Components, settings Settings) error {
-	cli, err := client.New(components.RestConfig, client.Options{Scheme: NewScheme()})
-	if err != nil {
-		return fmt.Errorf("create migration client: %w", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), migrationTimeout)
-	defer cancel()
-
-	if err := labelLegacyKeeperResources(ctx, cli, settings.WatchNamespace, components.Logger); err != nil {
-		return fmt.Errorf("label existing KeeperCluster resources: %w", err)
-	}
-
-	return nil
 }
