@@ -1,0 +1,84 @@
+name: Tag release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to tag, e.g. v0.1.0
+        required: true
+        type: string
+      publish:
+        description: Publish the draft release after release.yaml succeeds
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      publish:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: github.repository == 'ClickHouse/clickhouse-operator' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      # Tags pushed with GITHUB_TOKEN don't trigger release.yaml, tags pushed with an App token do.
+      - name: Generate App token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        id: generate-token
+        with:
+          app-id: ${{ secrets.WORKFLOW_AUTH_PUBLIC_APP_ID }}
+          private-key: ${{ secrets.WORKFLOW_AUTH_PUBLIC_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: clickhouse-operator
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.generate-token.outputs.token }}
+
+      - name: Tag and wait for release
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$VERSION is not a vX.Y.Z version"
+            exit 1
+          fi
+          last=$(git tag --list "v[0-9]*.[0-9]*.[0-9]*" --sort=-v:refname | head -n1)
+          if [ "$VERSION" = "$last" ] || [ "$(printf '%s\n' "$last" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            echo "::error::$VERSION must be greater than the last release $last"
+            exit 1
+          fi
+
+          git tag "$VERSION" "$GITHUB_SHA"
+          git push origin "$VERSION"
+          run=
+          for _ in $(seq 12); do
+            run=$(gh run list --workflow release.yaml --branch "$VERSION" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            if [ -n "$run" ]; then
+              break
+            fi
+            sleep 10
+          done
+          if [ -z "$run" ]; then
+            echo "::error::release.yaml run for $VERSION did not start"
+            exit 1
+          fi
+          gh run watch "$run" --interval 60 --exit-status
+
+          if [ "$PUBLISH" = true ]; then
+            gh release edit "$VERSION" --draft=false
+          fi

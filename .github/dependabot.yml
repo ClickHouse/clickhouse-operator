@@ -4,6 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "tuesday"
+      time: "08:00"
     open-pull-requests-limit: 10
     # Include indirect/transitive modules, not just direct ones.
     allow:
@@ -23,6 +25,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "tuesday"
+      time: "08:00"
     open-pull-requests-limit: 5
     groups:
       github-actions:
@@ -35,6 +39,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "tuesday"
+      time: "08:00"
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chores"
