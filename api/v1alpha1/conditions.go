@@ -72,9 +72,10 @@ const (
 
 // ClickHouseCluster specific condition types and reasons.
 const (
-	// ClickHouseConditionTypeSchemaInSync indicates that databases were created on all new replicas and deleted
-	// replicas metadata was removed. This condition indicates that newly created replicas are ready to use or cluster
-	// should operate normally after scale down, but it does not mean that all replicas have the same schema.
+	// ClickHouseConditionTypeSchemaInSync indicates that joining replicas registered all replicated
+	// databases and tables and caught up on the replicated schema before being opened to client traffic,
+	// and that removed replicas were deregistered from Keeper. It does not mean that all replicas
+	// have the same schema or data: only Replicated databases are kept in sync.
 	ClickHouseConditionTypeSchemaInSync ConditionType = "SchemaInSync"
 
 	ClickHouseConditionSchemaSyncDisabled           ConditionReason = "SchemaSyncDisabled"
@@ -82,6 +83,7 @@ const (
 	ClickHouseConditionDatabasesNotCreated          ConditionReason = "DatabasesNotCreated"
 	ClickHouseConditionDefaultDatabaseNotReplicated ConditionReason = "DefaultDatabaseNotReplicated"
 	ClickHouseConditionReplicasNotCleanedUp         ConditionReason = "ReplicasNotCleanedUp"
+	ClickHouseConditionReplicaRestorePending        ConditionReason = "ReplicaRestorePending"
 
 	// ClickHouseConditionTypeExternalSecretValid indicates whether the externally managed Secret contains all required keys.
 	// This condition is present only when spec.externalSecret is configured; it is removed when externalSecret is unset.

@@ -75,6 +75,7 @@ func (r *StatusManager[S, SP, C]) SetConditions(conditions []metav1.Condition) {
 
 	for _, condition := range conditions {
 		condition.ObservedGeneration = gen
+		condition.Message = truncateString(condition.Message, maxConditionMessageLength)
 		SetStatusCondition(clusterCond, condition)
 	}
 }

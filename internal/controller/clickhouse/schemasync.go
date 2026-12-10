@@ -20,6 +20,8 @@ import (
 type schemaSyncResult struct {
 	defaultDBReplicated map[v1.ClickHouseReplicaID]bool
 	databasesSynced     map[v1.ClickHouseReplicaID]bool
+	restored            map[v1.ClickHouseReplicaID]bool
+	restoreErrors       map[v1.ClickHouseReplicaID]error
 
 	admissionFailed bool
 
@@ -93,7 +95,34 @@ func (r *clickhouseReconciler) reconcileSchemaSync(ctx context.Context, log ctrl
 
 	r.schemaSync.databasesSynced = r.commander.SyncDatabases(syncCtx, log, sources, targets, ctrlutil.WithParallelism(ctrlutil.DefaultParallelism))
 
+	r.restoreReplicas(syncCtx, log, targets)
+
 	return chctrl.StepContinue(), nil
+}
+
+// restoreReplicas re-registers joining replicas whose retained volume outlived their Keeper registration.
+func (r *clickhouseReconciler) restoreReplicas(ctx context.Context, log ctrlutil.Logger, targets []v1.ClickHouseReplicaID) {
+	synced := slices.DeleteFunc(slices.Clone(targets), func(id v1.ClickHouseReplicaID) bool {
+		return !r.schemaSync.databasesSynced[id]
+	})
+
+	res := ctrlutil.ExecuteParallel(ctx, synced, func(ctx context.Context, id v1.ClickHouseReplicaID) (struct{}, error) {
+		return struct{}{}, r.commander.RestoreReplica(ctx, log, id)
+	})
+
+	r.schemaSync.restored = map[v1.ClickHouseReplicaID]bool{}
+	r.schemaSync.restoreErrors = map[v1.ClickHouseReplicaID]error{}
+
+	for id, result := range res {
+		if result.Err != nil {
+			log.Warn("failed to restore replica registration", "replica_id", id, "error", result.Err)
+			r.schemaSync.restoreErrors[id] = result.Err
+
+			continue
+		}
+
+		r.schemaSync.restored[id] = true
+	}
 }
 
 // reconcileReplicaReadiness opens client traffic for ready replicas and withdraws it from replicas scheduled for deletion.
@@ -255,12 +284,25 @@ func (r *clickhouseReconciler) reconcileSyncCondition(_ context.Context, _ ctrlu
 		return chctrl.StepContinue(), nil
 	}
 
-	var nonReplicatedDefaultDatabaseIDs []string
+	var nonReplicatedDefaultDatabaseIDs, restorePendingIDs []string
 
 	for id, replicated := range r.schemaSync.defaultDBReplicated {
 		if !replicated {
 			nonReplicatedDefaultDatabaseIDs = append(nonReplicatedDefaultDatabaseIDs, id.String())
 		}
+	}
+
+	for id, synced := range r.schemaSync.databasesSynced {
+		if !synced || r.schemaSync.restored[id] {
+			continue
+		}
+
+		pending := id.String()
+		if err := r.schemaSync.restoreErrors[id]; err != nil {
+			pending += " (" + err.Error() + ")"
+		}
+
+		restorePendingIDs = append(restorePendingIDs, pending)
 	}
 
 	allReplicasReachable := len(r.reachableReplicas) == len(r.ReplicaState)
@@ -285,6 +327,17 @@ func (r *clickhouseReconciler) reconcileSyncCondition(_ context.Context, _ ctrlu
 			Status:  metav1.ConditionFalse,
 			Reason:  v1.ClickHouseConditionDefaultDatabaseNotReplicated,
 			Message: "Default database is not Replicated on replicas: " + strings.Join(nonReplicatedDefaultDatabaseIDs, ", "),
+		})
+
+		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
+
+	case len(restorePendingIDs) > 0:
+		slices.Sort(restorePendingIDs)
+		r.SetCondition(metav1.Condition{
+			Type:    v1.ClickHouseConditionTypeSchemaInSync,
+			Status:  metav1.ConditionFalse,
+			Reason:  v1.ClickHouseConditionReplicaRestorePending,
+			Message: "Joining replicas are restoring Keeper registration or catching up on the replicated schema: " + strings.Join(restorePendingIDs, ", "),
 		})
 
 		return chctrl.StepRequeue(chctrl.RequeueProbePoll), nil
@@ -339,7 +392,7 @@ func (r *clickhouseReconciler) trafficAdmission() map[v1.ClickHouseReplicaID]boo
 		default:
 			// Presence, not the value: a populated non-Replicated default database is preserved and still admitted.
 			_, prepared := r.schemaSync.defaultDBReplicated[id]
-			trafficAdmitted[id] = prepared && r.schemaSync.databasesSynced[id]
+			trafficAdmitted[id] = prepared && r.schemaSync.restored[id]
 		}
 	}
 

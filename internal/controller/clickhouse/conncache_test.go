@@ -73,7 +73,7 @@ var _ = Describe("replica connections", func() {
 			return "", errors.New("replica pod has no IP")
 		}
 
-		cmd := newCommander(logger, &cluster, &corev1.Secret{}, dialer, resolver, nil)
+		cmd := newCommander(logger, &cluster, &corev1.Secret{}, dialer, resolver, nil, nil)
 
 		_, err := cmd.Probe(ctx, id)
 		Expect(err).To(MatchError(ContainSubstring("replica pod has no IP")))
@@ -86,7 +86,7 @@ var _ = Describe("replica connections", func() {
 		}
 		cache := newConnCache()
 		secret := &corev1.Secret{}
-		newCommander(logger, &cluster, secret, dialer, nil, cache)
+		newCommander(logger, &cluster, secret, dialer, nil, nil, cache)
 
 		cmd, ok := newObservingCommander(logger, &cluster, secret, dialer, cache)
 		Expect(ok).To(BeTrue())
