@@ -186,7 +186,9 @@ spec:
         resources:
           requests:
             storage: 1Gi
-    ---
+    ```
+
+    ```yaml
     apiVersion: clickhouse.com/v1alpha1
     kind: ClickHouseCluster
     metadata:
