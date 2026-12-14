@@ -40,7 +40,7 @@ gh pr view {PR} --json number,headRefOid,title,url --jq '{number,sha:.headRefOid
 ```
 Use workflow `pr` for PR runs.
 
-**From a Praktika report URL** (`...praktika.html?PR=357&sha=abc123&name_0=PR`):
+**From a Praktika report URL** (`...report.html?PR=357&sha=abc123&name_0=PR`):
 - Extract `PR`, `sha`, `name_0` from the query params.
 - Normalize `name_0`: lowercase, spaces → underscores (`"PR"` → `"pr"`).
 

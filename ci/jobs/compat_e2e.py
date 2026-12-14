@@ -24,13 +24,14 @@ Go/helm/kubebuilder come from the go-env pre-hook (on PATH via /usr/local/bin);
 Docker must be provided by the runner image. The Docker/Kind plumbing is shared
 with the e2e job in ci/jobs/kind_env.py.
 
-Reporting: Ginkgo writes a JUnit report per suite (`--ginkgo.junit-report`); we
-parse them into a praktika Result with one sub-result per test case
-(ci/jobs/junit_result.py) and `complete_job()` it, so the report page shows a
-per-spec table. The job's verdict comes from the parsed cases reconciled with
-the `make` exit code, so `enable_exit_code_result` is only a last-resort
-fallback here. On failure, kind/kubectl diagnostics and the suite's report dir
-(per-spec resource dumps and pod logs) are archived and attached to the Result.
+Reporting: Ginkgo writes a JUnit report per suite (`--ginkgo.junit-report`);
+praktika's JUnit translator (ResultTranslator.from_junit) parses them into a
+Result with one sub-result per test case and we `complete_job()` it, so the
+report page shows a per-spec table. The job's verdict comes from the parsed
+cases reconciled with the `make` exit code, so `enable_exit_code_result` is
+only a last-resort fallback here. On failure, kind/kubectl diagnostics and the
+suite's report dir (per-spec resource dumps and pod logs) are archived and
+attached to the Result.
 """
 import os
 import subprocess
@@ -38,7 +39,6 @@ import sys
 
 sys.path.insert(0, os.getcwd())  # ensure repo root is importable for ci.*
 from ci.jobs import kind_env  # noqa: E402
-from ci.jobs.junit_result import build_job_result  # noqa: E402
 
 from praktika.result import Result  # noqa: E402
 from praktika.utils import Utils  # noqa: E402
@@ -87,11 +87,11 @@ def main():
         if archive:
             extra_files.append(archive)
     # Ginkgo writes report/junit-report.xml under each suite's package dir.
-    result = build_job_result(
+    result = Result.from_junit_report(
         report_glob=f"{REPORT_DIR}/junit-report.xml",
-        run_exit_code=exit_code,
         stopwatch=sw,
-        extra_files=extra_files,
+        process_exit_code=exit_code,
+        files=extra_files,
     )
     result.complete_job()  # dumps the Result and exits with the matching code
 
