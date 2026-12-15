@@ -36,23 +36,31 @@ REPORT_DIR = "test/e2e/report"
 
 def main():
     sw = Utils.Stopwatch()
+    # Each setup step is timed as its own sub-result so the report shows where the
+    # pre-suite time goes (see ci/jobs/kind_env.py:stage).
+    stages = []
     try:
         node_image = os.environ.get("K8S_IMAGE") or kind_env.K8S_LATEST
 
-        kind_env.require_docker()
-        kind_env.install_kind()
-        kind_env.install_kubectl(node_image)
-        kind_env.create_cluster(node_image)
+        def _setup_tools():
+            kind_env.require_docker()
+            kind_env.install_kind()
+            kind_env.install_kubectl(node_image)
+
+        kind_env.stage(stages, "Setup docker + kind", _setup_tools)
+        kind_env.stage(stages, "Create kind cluster", kind_env.create_cluster, node_image)
 
         # Run the suite without raising on failure: Ginkgo still writes the JUnit
         # report on test failures, and we want to parse it either way. E2E_SHARD
         # is already in the environment (set by the job command) and inherited by
         # `make`.
         print("+ make test-e2e", flush=True)
+        suite_sw = Utils.Stopwatch()
         exit_code = subprocess.run("make test-e2e", shell=True).returncode
     except Exception as e:  # setup/provisioning failure before the suite runs
         archive = kind_env.collect_diagnostics(REPORT_DIR)
         Result.create_from(
+            results=stages,
             status=Result.Status.ERROR,
             stopwatch=sw,
             info=f"e2e setup failed: {e}",
@@ -71,12 +79,15 @@ def main():
     if os.path.isfile(ginkgo_json):
         extra_files.append(ginkgo_json)
 
-    result = Result.from_junit_report(
+    suite = Result.from_junit_report(
+        name="Test suite",
         report_glob=f"{REPORT_DIR}/junit-report.xml",
-        stopwatch=sw,
+        stopwatch=suite_sw,
         process_exit_code=exit_code,
         files=extra_files,
     )
+    # Setup stages + the test suite as siblings under the job result.
+    result = Result.create_from(results=[*stages, suite], stopwatch=sw)
     result.complete_job()  # dumps the Result and exits with the matching code
 
 
