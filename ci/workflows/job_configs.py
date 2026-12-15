@@ -346,7 +346,6 @@ class JobConfigs:
                 "./ci/kind-cluster.config",
                 "./ci/jobs/compat_e2e.py",
                 "./ci/jobs/kind_env.py",
-                "./ci/jobs/junit_result.py",
                 "./go.mod",
                 "./go.sum",
                 "./Makefile",
@@ -380,7 +379,6 @@ class JobConfigs:
                 "./ci/kind-cluster.config",
                 "./ci/jobs/e2e.py",
                 "./ci/jobs/kind_env.py",
-                "./ci/jobs/junit_result.py",
                 "./go.mod",
                 "./go.sum",
                 "./Makefile",
@@ -436,8 +434,10 @@ class JobConfigs:
         runs_on=[RunnerLabels.ARM_2CPU_4G_BEDROCK],
         command=(
             "python3 -I -m praktika review --provider bedrock-openai "
-            "--model global.openai.gpt-5.6-sol --reasoning-effort high "
-            "--prompt ./ci/prompts/code_review.md --fail-for-draft-pr"
+            "--model global.openai.gpt-6.1-sol --reasoning-effort xhigh "
+            "--timeout 360 "
+            "--prompt ./ci/prompts/code_review.md "
+            "--approve-up-to P2 --request-changes-on P1"
         ),
         allow_failure=True,
         enable_gh_auth=True,

@@ -9,6 +9,8 @@ from praktika.infrastructure import (
 )
 from praktika.settings import Settings
 
+from ci.infrastructure import image_builder
+
 
 # S3 prefixes the runner instance roles are scoped to. Both the artifact
 # and the report bucket are granted (they are often the same bucket, in
@@ -58,9 +60,12 @@ _TRUSTED_DENY_ACCESS_UNTRUSTED = {
 
 # until published in pip
 _PRAKTIKA_PACKAGE_BASE_URL = "https://praktika-artifacts-eu-north-1.s3.amazonaws.com/packages"
-PRAKTIKA_VERSION="0.1.28"
-_PRAKTIKA_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika-{PRAKTIKA_VERSION}-py3-none-any.whl"
-_PRAKTIKA_CONTROLLER_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika_controller-{PRAKTIKA_VERSION}-py3-none-any.whl"
+PRAKTIKA_VERSION="0.1.35.dev0+gf397746a4908"
+# The "+" local-version separator must be %2B in the S3 URL (a literal "+" 403s
+# on S3; pip decodes %2B back to "+").
+_VERSION_URL = PRAKTIKA_VERSION.replace("+", "%2B")
+_PRAKTIKA_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika-{_VERSION_URL}-py3-none-any.whl"
+_PRAKTIKA_CONTROLLER_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika_controller-{_VERSION_URL}-py3-none-any.whl"
 
 _NODE_MAJOR = "20"
 
@@ -148,8 +153,10 @@ EOF
 
 def _image_builders():
     # Bump whenever the recipe/components change so Image Builder creates a new
-    # recipe + component versions and rebuilds the AMI.
-    image_recipe_version = "1.0.14"
+    # recipe + component versions and rebuilds the AMI. The full recipe (OS
+    # packages, controller runtime, image tests, parent-OS choice) is project-
+    # owned in ci/infrastructure/image_builder.py.
+    image_recipe_version = "1.1.0"
     prebuilt_venvs = [
         # The `infrastructure` extra pulls Praktika's runtime deps
         # (boto3/PyJWT/cryptography/requests) automatically; pytest and the
@@ -175,7 +182,7 @@ def _image_builders():
         # Build-phase: prep host for kind (classic image store + inotify limits).
         _kind_host_setup_component(),
         # Test-phase: validate the image after build.
-        Components.create_image_test_component(
+        image_builder.create_image_test_component(
             name="project-image-test",
             commands=[
                 "test -d /opt/praktika/work",
@@ -185,7 +192,7 @@ def _image_builders():
             ],
         ),
     ]
-    # The Ubuntu 24.04 parent AMI ships an 8 GB gp3 root volume on /dev/sda1;
+    # The Ubuntu 26.04 parent AMI ships an 8 GB gp3 root volume on /dev/sda1;
     # double it to 16 GB so the baked tooling + Docker layers have room.
     block_device_mappings = [
         {
@@ -198,7 +205,7 @@ def _image_builders():
         }
     ]
     builders = [
-        Components.create_ubuntu_image_builder_config(
+        image_builder.build_ubuntu_image(
             name="ci-arm64-image",
             version=image_recipe_version,
             controller_package=_PRAKTIKA_CONTROLLER_WHL,
@@ -206,7 +213,7 @@ def _image_builders():
             components=custom_components,
             instance_types=["c7g.2xlarge"],
         ),
-        Components.create_ubuntu_image_builder_config(
+        image_builder.build_ubuntu_image(
             name="ci-x86_64-image",
             version=image_recipe_version,
             controller_package=_PRAKTIKA_CONTROLLER_WHL,
@@ -300,12 +307,12 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
 # is PR-only, so the bedrock grant lives only on the untrusted bedrock pool.
 _ARM, _AMD = "ci-arm64-image", "ci-x86_64-image"
 _RUNNER_POOLS = [
-    _runner_pool("arm-2cpu-4g", "c7g.large", _ARM, untrusted=False, capacity_reserve=4),
+    _runner_pool("arm-2cpu-4g", "c7g.large", _ARM, untrusted=False),
     _runner_pool("amd-2cpu-4g", "c7a.large", _AMD, untrusted=False),
     _runner_pool("arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=False),
     _runner_pool("amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=False),
-    _runner_pool("pr-arm-2cpu-4g", "c7g.large", _ARM, untrusted=True, capacity_reserve=4),
-    _runner_pool("pr-amd-2cpu-4g", "c7a.large", _AMD, untrusted=True, capacity_reserve=4),
+    _runner_pool("pr-arm-2cpu-4g", "c7g.large", _ARM, untrusted=True, capacity_reserve=2),
+    _runner_pool("pr-amd-2cpu-4g", "c7a.large", _AMD, untrusted=True, capacity_reserve=2),
     _runner_pool("pr-arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=True),
     _runner_pool("pr-amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=True),
     _runner_pool(
@@ -318,7 +325,7 @@ _RUNNER_POOLS = [
 PROJECTS = [
     CloudInfrastructure.Config(
         name=Settings.PROJECT_NAME,
-        min_praktika_version="0.1.26",
+        min_praktika_version="0.1.35",
         vpcs=[
             VPC.Config(
                 subnets=[

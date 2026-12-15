@@ -14,11 +14,12 @@ Env:
   E2E_SHARD   "index/total" for the Go harness, e.g. "2/4" (passed to `make`)
   K8S_IMAGE   Kind node image tag (default kind_env.K8S_LATEST)
 
-Reporting: Ginkgo writes report/junit-report.xml; we parse it into a praktika
-Result with one sub-result per spec (ci/jobs/junit_result.py) and complete_job()
-it. On failure, kind/kubectl diagnostics and the suite's report dir (per-spec
-resource dumps and pod logs) are archived and attached to the Result. Unlike
-compat-e2e, there is no image pre-pull and no operator-sdk/opm.
+Reporting: Ginkgo writes report/junit-report.xml; praktika's JUnit translator
+(ResultTranslator.from_junit) parses it into a Result with one sub-result per
+spec, which we complete_job(). On failure, kind/kubectl diagnostics and the
+suite's report dir (per-spec resource dumps and pod logs) are archived and
+attached to the Result. Unlike compat-e2e, there is no image pre-pull and no
+operator-sdk/opm.
 """
 import os
 import subprocess
@@ -26,7 +27,6 @@ import sys
 
 sys.path.insert(0, os.getcwd())  # ensure repo root is importable for ci.*
 from ci.jobs import kind_env  # noqa: E402
-from ci.jobs.junit_result import build_job_result  # noqa: E402
 
 from praktika.result import Result  # noqa: E402
 from praktika.utils import Utils  # noqa: E402
@@ -71,11 +71,11 @@ def main():
     if os.path.isfile(ginkgo_json):
         extra_files.append(ginkgo_json)
 
-    result = build_job_result(
+    result = Result.from_junit_report(
         report_glob=f"{REPORT_DIR}/junit-report.xml",
-        run_exit_code=exit_code,
         stopwatch=sw,
-        extra_files=extra_files,
+        process_exit_code=exit_code,
+        files=extra_files,
     )
     result.complete_job()  # dumps the Result and exits with the matching code
 
