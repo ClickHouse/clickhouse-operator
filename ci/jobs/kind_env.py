@@ -27,6 +27,11 @@ CLICKHOUSE_IMAGES = (
 )
 DIAG_DIR = "failure-diagnostics"
 DIAG_ARCHIVE = "failure-diagnostics.tgz"
+# DockerHub pull-through cache endpoint (host:port). In-cluster containerd pulls
+# of docker.io images are routed here so they hit the warm S3 cache instead of
+# docker.io. Must match the DockerProxy dns_record:listen_port in
+# ci/infrastructure/projects.py (_DOCKER_MIRROR_ENDPOINT).
+DOCKER_MIRROR_ENDPOINT = "dockerhub-proxy.ci.internal:5000"
 
 
 def sh(cmd, check=True, **kwargs):
@@ -114,6 +119,46 @@ def create_cluster(node_image=None, name=DEFAULT_CLUSTER, config=KIND_CONFIG):
     if config:
         cmd += f" --config {config}"
     sh(cmd)
+    _configure_registry_mirror(name)
+
+
+def _configure_registry_mirror(name=DEFAULT_CLUSTER):
+    """Drop a containerd certs.d hosts.toml on every node so in-cluster docker.io
+    pulls go through the DockerHub pull-through cache (DOCKER_MIRROR_ENDPOINT).
+
+    The kind config sets registry config_path=/etc/containerd/certs.d; this writes
+    the per-registry hosts.toml there (containerd reads it live per pull, no
+    restart). The proxy serves plain HTTP, hence the http:// endpoint. Best-effort:
+    a node we cannot configure just pulls from docker.io directly."""
+    hosts_toml = (
+        f'[host."http://{DOCKER_MIRROR_ENDPOINT}"]\n'
+        '  capabilities = ["pull", "resolve"]\n'
+    )
+    try:
+        nodes = subprocess.check_output(
+            ["kind", "get", "nodes", "--name", name], text=True
+        ).split()
+    except subprocess.CalledProcessError as e:
+        print(f"WARNING: could not list kind nodes for registry mirror: {e}", flush=True)
+        return
+    for node in nodes:
+        print(
+            f"+ configure docker.io registry-mirror on {node} -> {DOCKER_MIRROR_ENDPOINT}",
+            flush=True,
+        )
+        try:
+            subprocess.run(
+                ["docker", "exec", "-i", node, "sh", "-c",
+                 "mkdir -p /etc/containerd/certs.d/docker.io && "
+                 "cat > /etc/containerd/certs.d/docker.io/hosts.toml"],
+                input=hosts_toml, text=True, check=True,
+            )
+        except subprocess.CalledProcessError as e:
+            print(
+                f"WARNING: registry-mirror setup failed on {node} ({e}); "
+                "node will pull from docker.io",
+                flush=True,
+            )
 
 
 def prepull(versions, cluster=DEFAULT_CLUSTER):
