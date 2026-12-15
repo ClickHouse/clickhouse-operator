@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -35,6 +36,11 @@ type Components struct {
 	Logger     controllerutil.Logger
 	Dialer     controllerutil.DialContextFunc
 	Fetcher    upgrade.Fetcher
+
+	// CacheLabelSelector, when set, restricts the manager cache to objects matching it.
+	// Unset in production; the parallel e2e suite uses it to give each Ginkgo process a
+	// manager that only sees the objects labelled for that process.
+	CacheLabelSelector labels.Selector
 }
 
 // NewScheme returns the runtime scheme with all types the operator works with.
@@ -115,6 +121,11 @@ func New(components Components, settings Settings) (ctrl.Manager, error) {
 		}
 	} else {
 		components.Logger.Info("Watching all namespaces")
+	}
+
+	if components.CacheLabelSelector != nil {
+		components.Logger.Info("Scoping cache by label selector", "selector", components.CacheLabelSelector.String())
+		mgrOptions.Cache.DefaultLabelSelector = components.CacheLabelSelector
 	}
 
 	mgr, err := ctrl.NewManager(components.RestConfig, mgrOptions)
