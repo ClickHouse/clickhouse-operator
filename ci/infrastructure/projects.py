@@ -12,50 +12,27 @@ from praktika.settings import Settings
 from ci.infrastructure import image_builder
 
 
-# S3 prefixes the runner instance roles are scoped to. Both the artifact
-# and the report bucket are granted (they are often the same bucket, in
-# which case the duplicate collapses away).
-_PROJECT_S3_PREFIXES = list(
-    dict.fromkeys(
-        [
-            f"{Settings.S3_ARTIFACT_BUCKET}/*",
-            f"{Settings.S3_REPORT_BUCKET}/*",
-        ]
-    )
-)
-
-_TRUSTED_RESOURCES = [
-    f"arn:aws:s3:::{Settings.S3_ARTIFACT_BUCKET}/REFs/*",
-]
-_PR_RESOURCES = [
-    f"arn:aws:s3:::{Settings.S3_ARTIFACT_BUCKET}/PRs/*",
-]
-# Untrusted (pr-*): may read trusted tiers, must not write them (no poisoning).
-_UNTRUSTED_DENY_WRITE_TRUSTED = {
-    "Sid": "DenyUntrustedWriteToTrusted",
-    "Effect": "Deny",
-    "Action": [
-        "s3:PutObject",
-        "s3:PutObjectTagging",
-        "s3:DeleteObject",
-        "s3:AbortMultipartUpload",
-    ],
-    "Resource": _TRUSTED_RESOURCES,
-}
-# Trusted (non-pr): must not read or write PR tiers (no tainted input).
-_TRUSTED_DENY_ACCESS_UNTRUSTED = {
-    "Sid": "DenyTrustedAccessToUntrusted",
-    "Effect": "Deny",
-    "Action": [
-        "s3:GetObject",
-        "s3:GetObjectTagging",
-        "s3:PutObject",
-        "s3:PutObjectTagging",
-        "s3:DeleteObject",
-        "s3:AbortMultipartUpload",
-    ],
-    "Resource": _PR_RESOURCES,
-}
+# Per-trust-tier runner S3 scopes, as positive allow-lists (no Deny carve-outs):
+# a tier simply isn't granted what it must not touch, so the boundary reads off
+# these lists directly. The artifact and report buckets are the same bucket here,
+# so one set of prefixes covers both.
+#
+#   - Untrusted (pr-*) pools run fork PR code: WRITE only their own PRs/ tier +
+#     the shared ci_cache; READ-ONLY the trusted REFs/ tier (restore snapshots)
+#     and runs/ (poll state.json). They are NOT granted REFs/ write (can't poison
+#     a trusted run), runs/ write (can't forge orchestrator state), or the
+#     DockerProxy's zot/ mirror cache (can't poison images consumed by trusted
+#     jobs) -- none are in their allow-list.
+#   - Trusted (non-pr) pools run push/main: WRITE REFs/ + ci_cache; READ-ONLY
+#     runs/. No PRs/ grant -> never consume untrusted artifacts.
+#
+# zot/ (the DockerProxy registry cache) is intentionally in NO runner list: only
+# the proxy instance role writes it, and runners consume the mirror over HTTP.
+_B = Settings.S3_ARTIFACT_BUCKET
+_UNTRUSTED_RUNNER_S3_PREFIXES = [f"{_B}/PRs", f"{_B}/ci_cache"]
+_UNTRUSTED_RUNNER_S3_PREFIXES_READONLY = [f"{_B}/REFs", f"{_B}/runs"]
+_TRUSTED_RUNNER_S3_PREFIXES = [f"{_B}/REFs", f"{_B}/ci_cache"]
+_TRUSTED_RUNNER_S3_PREFIXES_READONLY = [f"{_B}/runs"]
 
 
 # until published in pip
@@ -304,11 +281,15 @@ _ORCHESTRATOR_BEDROCK_IAM_STATEMENT = {
 
 def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve=0, extra_iam=None):
     """A job runner pool. `untrusted=True` pools back the PR (pr-*) fleet and get
-    the untrusted S3 trust-deny; the rest back trusted main/dispatch runs."""
-    trust_deny = (
-        _UNTRUSTED_DENY_WRITE_TRUSTED if untrusted else _TRUSTED_DENY_ACCESS_UNTRUSTED
+    the untrusted positive S3 allow-list (write own PRs/ tier + ci_cache, read-only
+    REFs//runs/); the rest back trusted main/dispatch runs (write REFs/)."""
+    s3_rw = _UNTRUSTED_RUNNER_S3_PREFIXES if untrusted else _TRUSTED_RUNNER_S3_PREFIXES
+    s3_ro = (
+        _UNTRUSTED_RUNNER_S3_PREFIXES_READONLY
+        if untrusted
+        else _TRUSTED_RUNNER_S3_PREFIXES_READONLY
     )
-    iam_statements = [trust_deny] + list(extra_iam or [])
+    ext = {"iam_statements": list(extra_iam)} if extra_iam else {}
     return Components.RunnerPool(
         name=name,
         instance_type=instance_type,
@@ -326,12 +307,13 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
         image_builder=_IMAGE_BUILDERS_BY_NAME[image_builder],
         allowed_ssm_parameters=[],
         allowed_secrets=[],
-        allowed_s3_prefixes=_PROJECT_S3_PREFIXES,
+        allowed_s3_prefixes=list(s3_rw),
+        allowed_s3_prefixes_readonly=list(s3_ro),
         allow_all_ssm_parameters=False,
         allow_all_secrets=False,
         allow_all_s3_prefixes=False,
         allow_ssm_debug=False,
-        ext={"iam_statements": iam_statements},
+        ext=ext,
     )
 
 
