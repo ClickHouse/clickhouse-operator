@@ -289,6 +289,12 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
         max_size=50,
         capacity_reserve=capacity_reserve,
         volume_size_gb=100,
+        # Job setup is IO-bound (unpacking the ~1.3 GB go-env bundle, docker image
+        # loads into kind), so lift the gp3 root volume well above its 125 MiB/s /
+        # 3000 IOPS baseline. Throughput is capped at IOPS/4 by AWS, so 750 MiB/s
+        # needs >= 3000 IOPS. Instance size is unchanged.
+        volume_iops=4000,
+        volume_throughput=750,
         image_builder=_IMAGE_BUILDERS_BY_NAME[image_builder],
         allowed_ssm_parameters=[],
         allowed_secrets=[],
