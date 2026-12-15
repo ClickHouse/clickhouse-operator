@@ -69,12 +69,6 @@ def main():
         kind_env.stage(stages, "Setup docker + kind", _setup_tools)
         kind_env.stage(stages, "Create kind cluster", kind_env.create_cluster, node_image)
         kind_env.stage(stages, "Prepull ClickHouse images", kind_env.prepull, clickhouse_version)
-        # cert-manager / kube-network-policies / prometheus-operator are installed
-        # in-cluster by the suite; prepull + kind-load them so no node pulls them.
-        kind_env.stage(
-            stages, "Prepull dependency images",
-            lambda: kind_env.prepull_refs(kind_env.dependency_images(include_prometheus=True)),
-        )
 
         # Run the suite without raising on failure: Ginkgo still writes the JUnit
         # report on test failures, and we want to parse it either way. The job

@@ -7,10 +7,8 @@ only the Docker/Kind jobs need them; Docker itself must be provided by the
 runner image.
 """
 import os
-import re
 import subprocess
 import sys
-from pathlib import Path
 
 from praktika.result import Result
 from praktika.utils import Utils
@@ -173,86 +171,6 @@ def prepull(versions, cluster=DEFAULT_CLUSTER):
                 f"docker image inspect {ref} >/dev/null"
             )
             sh(f"kind load docker-image {ref} --name {cluster}")
-
-
-# Single source of truth for the dependency versions is the Go test harness
-# (test/testutil/utils.go); read them from there so this prepull never drifts.
-_UTILS_GO = "test/testutil/utils.go"
-_CERT_MANAGER_URL = "https://github.com/cert-manager/cert-manager/releases/download/{v}/cert-manager.yaml"
-_NETPOL_URL = "https://raw.githubusercontent.com/kubernetes-sigs/kube-network-policies/{v}/install.yaml"
-# Mirrors the chart + flags in test/deploy/deploy_test.go (compat only).
-_PROMETHEUS_CHART = "oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack"
-_PROMETHEUS_SETS = [
-    "alertmanager.enabled=false",
-    "pushgateway.enabled=false",
-    "nodeExporter.enabled=false",
-    "grafana.enabled=false",
-    "kube-state-metrics.enabled=false",
-    "server.enabled=false",
-]
-
-
-def _go_const(name):
-    """Read a `name = "value"` string const from the Go test harness."""
-    m = re.search(rf'{name}\s*=\s*"([^"]+)"', Path(_UTILS_GO).read_text())
-    if not m:
-        raise RuntimeError(f"const {name} not found in {_UTILS_GO}")
-    return m.group(1)
-
-
-def _extract_images(manifest_text):
-    """Container image refs (registry/repo:tag) from a rendered k8s manifest."""
-    return sorted(set(re.findall(r'image:\s*["\']?(\S+/\S+:[^"\'\s]+)', manifest_text)))
-
-
-def _curl(url):
-    return subprocess.check_output(["curl", "-fsSL", url], text=True)
-
-
-def dependency_images(include_prometheus=False):
-    """The non-ClickHouse test-dependency images (cert-manager, kube-network-
-    policies, and optionally the prometheus-operator), extracted from the exact
-    manifests/chart the Go suite installs. Best-effort: a source that fails to
-    render is skipped (its images just fall back to an in-cluster pull)."""
-    sources = [
-        _CERT_MANAGER_URL.format(v=_go_const("certmanagerVersion")),
-        _NETPOL_URL.format(v=_go_const("networkPolicyControllerVersion")),
-    ]
-    images = set()
-    for url in sources:
-        try:
-            images.update(_extract_images(_curl(url)))
-        except Exception as e:
-            print(f"WARNING: could not extract images from {url}: {e}", flush=True)
-    if include_prometheus:
-        try:
-            sets = " ".join(f"--set {s}" for s in _PROMETHEUS_SETS)
-            rendered = subprocess.check_output(
-                f"helm template prometheus {_PROMETHEUS_CHART} {sets}",
-                shell=True, text=True,
-            )
-            images.update(_extract_images(rendered))
-        except Exception as e:
-            print(f"WARNING: could not render prometheus chart images: {e}", flush=True)
-    return sorted(images)
-
-
-def prepull_refs(refs, cluster=DEFAULT_CLUSTER):
-    """Pull each image on the host and `kind load` it into the cluster so the test
-    pods don't pull it in-cluster (these are non-DockerHub, so they bypass the
-    registry-mirror either way; loading once beats a per-node in-cluster pull —
-    e.g. the kube-network-policies DaemonSet otherwise pulls on every node).
-    Best-effort per image: a failure is logged, not fatal (falls back to the
-    in-cluster pull)."""
-    for ref in refs:
-        try:
-            sh(
-                f"for i in 1 2 3; do docker pull {ref} && break || sleep 15; done; "
-                f"docker image inspect {ref} >/dev/null"
-            )
-            sh(f"kind load docker-image {ref} --name {cluster}")
-        except subprocess.CalledProcessError as e:
-            print(f"WARNING: prepull of {ref} failed ({e}); leaving it to an in-cluster pull", flush=True)
 
 
 def collect_diagnostics(report_dir, cluster=DEFAULT_CLUSTER):
