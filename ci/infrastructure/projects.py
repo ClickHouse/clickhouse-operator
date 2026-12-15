@@ -80,6 +80,12 @@ _DOCKER_MIRROR_ZONE = "ci.internal"
 _DOCKER_MIRROR_HOST = f"dockerhub-proxy.{_DOCKER_MIRROR_ZONE}"
 _DOCKER_MIRROR_ENDPOINT = f"{_DOCKER_MIRROR_HOST}:5000"
 _DOCKER_PROXY = Components.DockerProxy(
+    # Small Graviton box: this repo's proxy load is light (two ClickHouse images,
+    # a handful of concurrent compat/e2e jobs) and redirect_blob_url offloads the
+    # multi-GB layer bytes straight to S3, so the instance only fronts manifests +
+    # 307 redirects. No need for the network-optimized c7gn.xlarge the high-load
+    # clickhouse-private proxy uses, nor the c7g.large default.
+    instance_type="c7g.medium",
     s3_bucket=Settings.S3_ARTIFACT_BUCKET,
     s3_region=Settings.AWS_REGION,
     dockerhub_pat_ssm="/ci/docker/robotclickhouse-readonly-token",
