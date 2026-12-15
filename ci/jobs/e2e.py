@@ -49,6 +49,12 @@ def main():
 
         kind_env.stage(stages, "Setup docker + kind", _setup_tools)
         kind_env.stage(stages, "Create kind cluster", kind_env.create_cluster, node_image)
+        # cert-manager / kube-network-policies are installed in-cluster by the
+        # suite; prepull + kind-load them so no node pulls them (no prometheus here).
+        kind_env.stage(
+            stages, "Prepull dependency images",
+            lambda: kind_env.prepull_refs(kind_env.dependency_images(include_prometheus=False)),
+        )
 
         # Run the suite without raising on failure: Ginkgo still writes the JUnit
         # report on test failures, and we want to parse it either way. E2E_SHARD
