@@ -279,7 +279,7 @@ _ORCHESTRATOR_BEDROCK_IAM_STATEMENT = {
 }
 
 
-def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve=0, extra_iam=None):
+def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve=0, extra_iam=None, volume_size_gb=100):
     """A job runner pool. `untrusted=True` pools back the PR (pr-*) fleet and get
     the untrusted positive S3 allow-list (write own PRs/ tier + ci_cache, read-only
     REFs//runs/); the rest back trusted main/dispatch runs (write REFs/)."""
@@ -297,7 +297,7 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
         size=0,
         max_size=50,
         capacity_reserve=capacity_reserve,
-        volume_size_gb=100,
+        volume_size_gb=volume_size_gb,
         # Job setup is IO-bound (unpacking the ~1.3 GB go-env bundle, docker image
         # loads into kind), so lift the gp3 root volume well above its 125 MiB/s /
         # 3000 IOPS baseline. Throughput is capped at IOPS/4 by AWS, so 750 MiB/s
@@ -326,11 +326,14 @@ _RUNNER_POOLS = [
     _runner_pool("arm-2cpu-4g", "c7g.large", _ARM, untrusted=False),
     _runner_pool("amd-2cpu-4g", "c7a.large", _AMD, untrusted=False),
     _runner_pool("arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=False),
-    _runner_pool("amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=False),
+    # The amd-8cpu-16g pools run the Docker/Kind jobs (compat-e2e, e2e, bundle):
+    # docker image layers + kind node images + ClickHouse images fill the disk, so
+    # give them +20% root volume (100 -> 120 GB).
+    _runner_pool("amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=False, volume_size_gb=120),
     _runner_pool("pr-arm-2cpu-4g", "c7g.large", _ARM, untrusted=True, capacity_reserve=2),
     _runner_pool("pr-amd-2cpu-4g", "c7a.large", _AMD, untrusted=True, capacity_reserve=2),
     _runner_pool("pr-arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=True),
-    _runner_pool("pr-amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=True),
+    _runner_pool("pr-amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=True, volume_size_gb=120),
     _runner_pool(
         "pr-arm-2cpu-4g-bedrock", "c7g.large", _ARM, untrusted=True,
         extra_iam=[_CODE_REVIEW_BEDROCK_IAM_STATEMENT],
