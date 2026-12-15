@@ -70,6 +70,24 @@ _PRAKTIKA_CONTROLLER_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika_controller-{_
 _NODE_MAJOR = "20"
 
 
+# Dedicated DockerHub pull-through cache (Components.DockerProxy: one zot instance
+# backed by S3). Runners reach it in the project VPC via a praktika-owned private
+# zone and use it as their docker registry-mirror (baked into the runner image,
+# see _image_builders). Modeled on clickhouse-private's docker_proxy, but stores
+# under the /zot prefix of this project's artifact bucket (per `use artifact
+# bucket`) and reuses the shared robotclickhouse read-only PAT SSM parameter.
+_DOCKER_MIRROR_ZONE = "ci.internal"
+_DOCKER_MIRROR_HOST = f"dockerhub-proxy.{_DOCKER_MIRROR_ZONE}"
+_DOCKER_MIRROR_ENDPOINT = f"{_DOCKER_MIRROR_HOST}:5000"
+_DOCKER_PROXY = Components.DockerProxy(
+    s3_bucket=Settings.S3_ARTIFACT_BUCKET,
+    s3_region=Settings.AWS_REGION,
+    dockerhub_pat_ssm="/ci/docker/robotclickhouse-readonly-token",
+    dns_zone=_DOCKER_MIRROR_ZONE,
+    dns_record=_DOCKER_MIRROR_HOST,
+)
+
+
 def _doc_lint_tools_component():
     """Build-phase Image Builder component installing Vale and Node + linkspector
     for the documentation-lint jobs."""
@@ -156,7 +174,7 @@ def _image_builders():
     # recipe + component versions and rebuilds the AMI. The full recipe (OS
     # packages, controller runtime, image tests, parent-OS choice) is project-
     # owned in ci/infrastructure/image_builder.py.
-    image_recipe_version = "1.1.0"
+    image_recipe_version = "1.1.1"
     prebuilt_venvs = [
         # The `infrastructure` extra pulls Praktika's runtime deps
         # (boto3/PyJWT/cryptography/requests) automatically; pytest and the
@@ -181,6 +199,10 @@ def _image_builders():
         _doc_lint_tools_component(),
         # Build-phase: prep host for kind (classic image store + inotify limits).
         _kind_host_setup_component(),
+        # Build-phase: point docker at the DockerHub pull-through cache (the
+        # component's own `jq -e` self-check fails the build if the mirror is not
+        # written, so no separate test-phase assertion is needed).
+        image_builder.docker_registry_mirror_component(_DOCKER_MIRROR_ENDPOINT),
         # Test-phase: validate the image after build.
         image_builder.create_image_test_component(
             name="project-image-test",
@@ -349,6 +371,7 @@ PROJECTS = [
         report_pages=[Components.report_page_config],
         image_builders=_IMAGE_BUILDERS,
         github_token_minters=[_GH_TOKEN_MINTER],
+        docker_proxy=_DOCKER_PROXY,
         orchestrator_pool=Components.OrchestratorPool(
             instance_type="t4g.xlarge",
             scaling=Components.OrchestratorPool.Scaling.Auto,
