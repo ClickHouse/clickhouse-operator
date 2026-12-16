@@ -102,13 +102,16 @@ func createInterceptor(
 			if requireImageTag && cr.Spec.ContainerTemplate.Image.Tag == "" {
 				return fmt.Errorf("refusing to create ClickHouseCluster %q without an explicit image tag", cr.Name)
 			}
+
 			if processLabel != nil {
 				cr.Spec.Labels = controllerutil.MergeMaps(cr.Spec.Labels, processLabel)
 			}
+
 		case *v1.KeeperCluster:
 			if requireImageTag && cr.Spec.ContainerTemplate.Image.Tag == "" {
 				return fmt.Errorf("refusing to create KeeperCluster %q without an explicit image tag", cr.Name)
 			}
+
 			if processLabel != nil {
 				cr.Spec.Labels = controllerutil.MergeMaps(cr.Spec.Labels, processLabel)
 			}

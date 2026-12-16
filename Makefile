@@ -208,7 +208,7 @@ E2E_PROCS ?= 4
 test-e2e: ginkgo ## Run all e2e tests in parallel. Honors E2E_SHARD (index/total) and E2E_PROCS.
 	mkdir -p test/e2e/report
 	$(GINKGO) --procs=$(E2E_PROCS) -race --timeout=30m -v \
-		--junit-report=report/junit-report.xml --json-report=report/ginkgo-report.json \
+		--junit-report=test/e2e/report/junit-report.xml --json-report=test/e2e/report/ginkgo-report.json \
 		./test/e2e/
 
 .PHONY: test-keeper-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.

@@ -120,6 +120,7 @@ var _ = SynchronizedBeforeSuite(func(ctx context.Context) []byte {
 	Expect(testutil.InstallNetworkPolicyController(ctx)).To(Succeed())
 
 	By("installing the cluster label admission policy")
+
 	sharedObjects = installClusterLabelPolicy(ctx, sharedClient)
 
 	if err := imagePuller.Wait(); err != nil {
