@@ -114,9 +114,13 @@ class JobConfigs:
         ],
     )
 
+    # Experiment (#432): both prepares use the same 8cpu-16g size (per arch). The
+    # amd prep is the head of a job chain with the E2E 4/4 shard (see e2e_test
+    # below); running it at the e2e runner size lets the whole chain share one
+    # amd-8cpu-16g runner instead of the 4/4 shard waiting for its own.
     prepare_go_env_arm = Job.Config(
         name="Prepare Go Env (arm)",
-        runs_on=[RunnerLabels.ARM_2CPU_4G],
+        runs_on=[RunnerLabels.ARM_8CPU_16G],
         command=f"python3 ci/jobs/go_env.py prepare {GO_ENV_ARM_ARTIFACT.path}",
         provides=[GO_ENV_ARM_ARTIFACT.name],
         timeout=30 * 60,
@@ -124,7 +128,7 @@ class JobConfigs:
     )
     prepare_go_env_amd = Job.Config(
         name="Prepare Go Env (amd)",
-        runs_on=[RunnerLabels.AMD_2CPU_4G],
+        runs_on=[RunnerLabels.AMD_8CPU_16G],
         command=f"python3 ci/jobs/go_env.py prepare {GO_ENV_AMD_ARTIFACT.path}",
         provides=[GO_ENV_AMD_ARTIFACT.name],
         timeout=30 * 60,
@@ -393,6 +397,13 @@ class JobConfigs:
             for shard in range(1, _E2E_SHARD_TOTAL + 1)
         ]
     )
+    # Experiment (#432): chain the last E2E shard onto Prepare Go Env (amd) so it
+    # runs back-to-back on the SAME amd-8cpu-16g runner the bundle was built on —
+    # no separate runner acquisition, and no ~1.3 GB go-env artifact download (the
+    # chain leaves the bundle in ci/tmp, which is also the install hook's INPUT_DIR,
+    # so the pre-hook extracts it locally). The other shards (1..3) still run as
+    # independent jobs off the S3 artifact. attach_to is native-engine only.
+    e2e_test[-1] = e2e_test[-1].attach_to(prepare_go_env_amd)
 
     # Builds the OLM bundle image and runs operator-sdk scorecard against a
     # throwaway Kind cluster — ci/jobs/bundle.py. Same Docker+Kind runner
