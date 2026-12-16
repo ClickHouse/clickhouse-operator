@@ -24,8 +24,14 @@ from ci.infrastructure import image_builder
 #     DockerProxy's zot/ mirror cache (can't poison images consumed by trusted
 #     jobs) -- none are in their allow-list.
 #   - Trusted (non-pr) pools run push/main: WRITE REFs/ + ci_cache; READ-ONLY
-#     runs/. No PRs/ grant -> never consume untrusted artifacts.
+#     runs/. Not granted PRs/ -- but the bucket is public-read (report viewer), so
+#     omitting PRs/ from the identity allow-list is NOT enough: the public bucket
+#     policy would still authorize an authenticated GetObject of a PR artifact.
+#     Trusted pools therefore ALSO carry an explicit Deny on PRs/ (below) so they
+#     cannot consume untrusted artifacts (e.g. a PR-authored go-env bundle).
 #
+# Untrusted pools need no Deny: public grants read, not write, so writes to
+# REFs//runs/ are blocked by omission; reading REFs/ read-only is intended.
 # zot/ (the DockerProxy registry cache) is intentionally in NO runner list: only
 # the proxy instance role writes it, and runners consume the mirror over HTTP.
 _B = Settings.S3_ARTIFACT_BUCKET
@@ -33,6 +39,24 @@ _UNTRUSTED_RUNNER_S3_PREFIXES = [f"{_B}/PRs", f"{_B}/ci_cache"]
 _UNTRUSTED_RUNNER_S3_PREFIXES_READONLY = [f"{_B}/REFs", f"{_B}/runs"]
 _TRUSTED_RUNNER_S3_PREFIXES = [f"{_B}/REFs", f"{_B}/ci_cache"]
 _TRUSTED_RUNNER_S3_PREFIXES_READONLY = [f"{_B}/runs"]
+# Explicit Deny on the PRs/ (untrusted) tier for TRUSTED pools. Required because
+# the bucket is public-read: a positive allow-list that just omits PRs/ cannot
+# stop a trusted role's authenticated GetObject of a public PR object; only a Deny
+# (or a non-public prefix) can. Untrusted pools don't get this -- reading their own
+# PRs/ tier and the trusted REFs/ tier read-only is intended.
+_TRUSTED_DENY_ACCESS_UNTRUSTED = {
+    "Sid": "DenyTrustedAccessToUntrusted",
+    "Effect": "Deny",
+    "Action": [
+        "s3:GetObject",
+        "s3:GetObjectTagging",
+        "s3:PutObject",
+        "s3:PutObjectTagging",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload",
+    ],
+    "Resource": [f"arn:aws:s3:::{_B}/PRs/*"],
+}
 
 
 # until published in pip
@@ -289,7 +313,13 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
         if untrusted
         else _TRUSTED_RUNNER_S3_PREFIXES_READONLY
     )
-    ext = {"iam_statements": list(extra_iam)} if extra_iam else {}
+    # Trusted pools carry an explicit Deny on the PRs/ tier (the bucket is
+    # public-read, so the positive allow-list alone can't block an authenticated
+    # read of a public PR object).
+    iam_statements = list(extra_iam or [])
+    if not untrusted:
+        iam_statements.append(_TRUSTED_DENY_ACCESS_UNTRUSTED)
+    ext = {"iam_statements": iam_statements} if iam_statements else {}
     return Components.RunnerPool(
         name=name,
         instance_type=instance_type,
