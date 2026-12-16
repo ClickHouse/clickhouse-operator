@@ -48,32 +48,41 @@ REPORT_DIR = "test/deploy/report"
 
 def main():
     sw = Utils.Stopwatch()
+    # Each setup step is timed as its own sub-result so the report shows where the
+    # pre-suite time goes (see ci/jobs/kind_env.py:stage). The two dominant costs
+    # here are "Create kind cluster" and "Prepull ClickHouse images".
+    stages = []
     try:
         node_image = os.environ["K8S_IMAGE"]
         clickhouse_version = os.environ["CLICKHOUSE_VERSION"]
         deploy_target = os.environ["DEPLOY_TARGET"]
 
-        if os.environ.get("FETCH_TAGS"):
-            kind_env.sh("git fetch --depth=1 --force origin 'refs/tags/v*:refs/tags/v*'")
-        kind_env.require_docker()
-        kind_env.install_kind()
-        kind_env.install_kubectl(node_image)
-        # Needed by the OLM deploy path; cheap no-ops for the others.
-        kind_env.sh("make operator-sdk opm")
-        kind_env.create_cluster(node_image)
-        kind_env.prepull(clickhouse_version)
+        def _setup_tools():
+            if os.environ.get("FETCH_TAGS"):
+                kind_env.sh("git fetch --depth=1 --force origin 'refs/tags/v*:refs/tags/v*'")
+            kind_env.require_docker()
+            kind_env.install_kind()
+            kind_env.install_kubectl(node_image)
+            # Needed by the OLM deploy path; cheap no-ops for the others.
+            kind_env.sh("make operator-sdk opm")
+
+        kind_env.stage(stages, "Setup docker + kind", _setup_tools)
+        kind_env.stage(stages, "Create kind cluster", kind_env.create_cluster, node_image)
+        kind_env.stage(stages, "Prepull ClickHouse images", kind_env.prepull, clickhouse_version)
 
         # Run the suite without raising on failure: Ginkgo still writes the JUnit
         # report on test failures, and we want to parse it either way. The job
         # verdict comes from the parsed cases reconciled with this exit code.
         env = {**os.environ, "CLICKHOUSE_VERSION": clickhouse_version}
         print(f"+ make {deploy_target}", flush=True)
+        suite_sw = Utils.Stopwatch()
         exit_code = subprocess.run(
             f"make {deploy_target}", shell=True, env=env
         ).returncode
     except Exception as e:  # setup/provisioning failure before the suite runs
         archive = kind_env.collect_diagnostics(REPORT_DIR)
         Result.create_from(
+            results=stages,
             status=Result.Status.ERROR,
             stopwatch=sw,
             info=f"compat-e2e setup failed: {e}",
@@ -87,12 +96,15 @@ def main():
         if archive:
             extra_files.append(archive)
     # Ginkgo writes report/junit-report.xml under each suite's package dir.
-    result = Result.from_junit_report(
+    suite = Result.from_junit_report(
+        name="Test suite",
         report_glob=f"{REPORT_DIR}/junit-report.xml",
-        stopwatch=sw,
+        stopwatch=suite_sw,
         process_exit_code=exit_code,
         files=extra_files,
     )
+    # Setup stages + the test suite as siblings under the job result.
+    result = Result.create_from(results=[*stages, suite], stopwatch=sw)
     result.complete_job()  # dumps the Result and exits with the matching code
 
 
