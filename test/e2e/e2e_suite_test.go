@@ -137,6 +137,7 @@ var _ = BeforeSuite(func(ctx context.Context) {
 		ProbeAddr:               "0",
 		EnablePDB:               true,
 		EnableNetworkPolicy:     true,
+		EnableFilteredCache:     true,
 		ResyncPeriod:            time.Minute,
 		MaxConcurrentReconciles: 4,
 		ObserveInterval:         15 * time.Second,
