@@ -120,12 +120,22 @@ var _ = Describe("ConfigGenerator", func() {
 		Expect(cfg.StorageConfiguration.Policies["default"].Volumes["main"].Disk).To(ConsistOf(disks))
 	})
 
-	It("should use internal replica hostnames for remote servers", func() {
-		data, err := clusterConfigGenerator(template.Must(template.New("").Parse(clusterConfigTemplateStr)), &ctx, v1.ClickHouseReplicaID{})
-		Expect(err).ToNot(HaveOccurred())
+	It("should use the pod hostname for self and internal hostnames for peers in remote servers", func() {
+		tmpl := template.Must(template.New("").Parse(clusterConfigTemplateStr))
 
-		for id := range ctx.Cluster.ReplicaIDs() {
-			Expect(data).To(ContainSubstring("host: " + ctx.Cluster.InternalHostnameByID(id)))
+		for selfID := range ctx.Cluster.ReplicaIDs() {
+			data, err := clusterConfigGenerator(tmpl, &ctx, selfID)
+			Expect(err).ToNot(HaveOccurred())
+
+			for id := range ctx.Cluster.ReplicaIDs() {
+				if id == selfID {
+					Expect(data).To(ContainSubstring("host: " + ctx.Cluster.HostnameByID(id)))
+					Expect(data).NotTo(ContainSubstring("host: " + ctx.Cluster.InternalHostnameByID(id)))
+				} else {
+					Expect(data).To(ContainSubstring("host: " + ctx.Cluster.InternalHostnameByID(id)))
+					Expect(data).NotTo(ContainSubstring("host: " + ctx.Cluster.HostnameByID(id)))
+				}
+			}
 		}
 	})
 
