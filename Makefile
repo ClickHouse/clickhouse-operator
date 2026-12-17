@@ -198,10 +198,18 @@ fuzz-clickhouse: generate # Run clickhouse spec fuzz tests
 
 fuzz: fuzz-keeper fuzz-clickhouse ## Run all fuzz tests
 
+# Number of parallel Ginkgo processes for the e2e suite. Each process runs its own operator
+# manager and spins up its own ClickHouse clusters in the shared Kind node, so keep this within
+# the runner's memory budget (~4 on an 8-CPU/16G runner). Override with E2E_PROCS=N.
+E2E_PROCS ?= 4
+
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
 .PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
-test-e2e: ## Run all e2e tests. Honors E2E_SHARD (index/total) for CI sharding.
-	go test ./test/e2e/ -race -test.timeout 30m -v --ginkgo.v --ginkgo.junit-report=report/junit-report.xml --ginkgo.json-report=report/ginkgo-report.json
+test-e2e: ginkgo ## Run all e2e tests in parallel. Honors E2E_SHARD (index/total) and E2E_PROCS.
+	mkdir -p test/e2e/report
+	$(GINKGO) --procs=$(E2E_PROCS) -race --timeout=30m -v \
+		--junit-report=test/e2e/report/junit-report.xml --json-report=test/e2e/report/ginkgo-report.json \
+		./test/e2e/
 
 .PHONY: test-keeper-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
 test-keeper-e2e: ## Run keeper e2e tests.
@@ -447,7 +455,7 @@ KUSTOMIZE_VERSION ?= v5.8.3
 CONTROLLER_TOOLS_VERSION ?= v0.23.0
 ENVTEST_VERSION ?= release-0.25
 GOLANGCI_LINT_VERSION ?= v2.15.0
-GINKGO_VERSION ?= v2.34.0
+GINKGO_VERSION ?= v2.36.0
 KUBEBUILDER_VERSION ?= v4.16.0
 CODESPELL_VERSION ?= 2.4.3
 CRD_SCHEMA_CHECKER_VERSION ?= latest

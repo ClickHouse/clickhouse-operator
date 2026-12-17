@@ -61,6 +61,13 @@ var (
 	}
 )
 
+// Shared, cluster-scoped state is installed on Ginkgo process 1 only and torn down there after
+// every process finishes; these handles carry it between the Synchronized setup/teardown nodes.
+var (
+	sharedClient  client.Client
+	sharedObjects []client.Object
+)
+
 // Run e2e tests using the Ginkgo runner.
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
@@ -88,22 +95,11 @@ var _ = ReportBeforeSuite(func(report Report) {
 	}
 })
 
-var _ = BeforeSuite(func(ctx context.Context) {
-	errorCore, observed := observer.New(zapcore.ErrorLevel)
-	errorLogs = observed
-
-	var (
-		err    error
-		logger = zap.NewRaw(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true), zap.RawZapOpts(
-			uberzap.WrapCore(func(core zapcore.Core) zapcore.Core { return zapcore.NewTee(core, errorCore) }),
-		))
-		zapLogger = controllerutil.NewLogger(logger)
-	)
-
-	ctrl.SetLogger(zapr.NewLogger(logger))
-
-	env = testutil.SetupEnv(testutil.SetupOptions{CertManagerScheme: true, RequireExplicitImageTag: true})
-	k8sClient, config, podDialer = env.Client, env.Config, env.Dialer
+// Process 1 installs the shared, cluster-scoped state once; every process then starts its own
+// manager scoped to the objects it creates (see SetupOptions.ScopeByProcess), so specs can run
+// across parallel Ginkgo processes without the managers reconciling each other's clusters.
+var _ = SynchronizedBeforeSuite(func(ctx context.Context) []byte {
+	sharedClient = testutil.SetupEnv(testutil.SetupOptions{CertManagerScheme: true}).Client
 
 	By("pre-loading clickhouse images into kind")
 
@@ -116,10 +112,6 @@ var _ = BeforeSuite(func(ctx context.Context) {
 
 	By("installing CRDs")
 	Expect(testutil.InstallCRDs(ctx)).To(Succeed())
-	DeferCleanup(func(ctx context.Context) {
-		By("removing CRDs")
-		Expect(testutil.UninstallCRDs(ctx)).To(Succeed())
-	})
 
 	By("installing the cert-manager")
 	Expect(testutil.InstallCertManager(ctx)).To(Succeed())
@@ -128,7 +120,31 @@ var _ = BeforeSuite(func(ctx context.Context) {
 	Expect(testutil.InstallNetworkPolicyController(ctx)).To(Succeed())
 
 	By("installing the cluster label admission policy")
-	installClusterLabelPolicy(ctx)
+
+	sharedObjects = installClusterLabelPolicy(ctx, sharedClient)
+
+	if err := imagePuller.Wait(); err != nil {
+		GinkgoWriter.Printf("failed to pre pull images: %s", err)
+	}
+
+	return nil
+}, func(_ []byte) {
+	errorCore, observed := observer.New(zapcore.ErrorLevel)
+	errorLogs = observed
+
+	logger := zap.NewRaw(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true), zap.RawZapOpts(
+		uberzap.WrapCore(func(core zapcore.Core) zapcore.Core { return zapcore.NewTee(core, errorCore) }),
+	))
+	zapLogger := controllerutil.NewLogger(logger)
+
+	ctrl.SetLogger(zapr.NewLogger(logger))
+
+	env = testutil.SetupEnv(testutil.SetupOptions{
+		CertManagerScheme:       true,
+		RequireExplicitImageTag: true,
+		ScopeByProcess:          true,
+	})
+	k8sClient, config, podDialer = env.Client, env.Config, env.Dialer
 
 	By("setting up the manager")
 
@@ -148,10 +164,11 @@ var _ = BeforeSuite(func(ctx context.Context) {
 	operatorConfig.Impersonate = rest.ImpersonationConfig{UserName: operatorUser, Groups: []string{"system:masters"}}
 
 	mgr, err := app.New(app.Components{
-		RestConfig: operatorConfig,
-		Logger:     zapLogger,
-		Dialer:     podDialer,
-		Fetcher:    &upgrade.StaticFetcher{Releases: supported.Releases},
+		RestConfig:         operatorConfig,
+		Logger:             zapLogger,
+		Dialer:             podDialer,
+		Fetcher:            &upgrade.StaticFetcher{Releases: supported.Releases},
+		CacheLabelSelector: env.CacheLabelSelector,
 	}, settings)
 	Expect(err).NotTo(HaveOccurred())
 
@@ -179,10 +196,17 @@ var _ = BeforeSuite(func(ctx context.Context) {
 
 	// Registered after the leak assertion so the cache stops before it runs.
 	DeferCleanup(env.StopCache)
+})
 
-	if err = imagePuller.Wait(); err != nil {
-		GinkgoWriter.Printf("failed to pre pull images: %s", err)
+// Per-process manager teardown is registered as DeferCleanup above; only the shared state
+// installed on process 1 is torn down here, once every process has finished.
+var _ = SynchronizedAfterSuite(func() {}, func(ctx context.Context) {
+	for _, obj := range sharedObjects {
+		Expect(client.IgnoreNotFound(sharedClient.Delete(ctx, obj))).To(Succeed())
 	}
+
+	By("removing CRDs")
+	Expect(testutil.UninstallCRDs(ctx)).To(Succeed())
 })
 
 var _ = BeforeEach(func() {
@@ -227,8 +251,10 @@ var _ = JustAfterEach(func(ctx context.Context) {
 	testutil.DumpNamespaceDiagnostics(ctx, env, testutil.TestNamespace(), "report")
 })
 
-// installClusterLabelPolicy denies operator writes of objects and pod templates missing the cluster label.
-func installClusterLabelPolicy(ctx context.Context) {
+// installClusterLabelPolicy denies operator writes of objects and pod templates missing the
+// cluster label. It returns the created objects so the caller can remove them once every
+// parallel process has finished.
+func installClusterLabelPolicy(ctx context.Context, cli client.Client) []client.Object {
 	GinkgoHelper()
 
 	rule := func(group string, resources ...string) admissionregistrationv1.NamedRuleWithOperations {
@@ -278,10 +304,10 @@ func installClusterLabelPolicy(ctx context.Context) {
 		},
 	}
 
-	for _, obj := range []client.Object{&policy, &binding} {
-		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, obj))).To(Succeed())
-		DeferCleanup(func(ctx context.Context) {
-			Expect(k8sClient.Delete(ctx, obj)).To(Succeed())
-		})
+	objects := []client.Object{&policy, &binding}
+	for _, obj := range objects {
+		Expect(client.IgnoreAlreadyExists(cli.Create(ctx, obj))).To(Succeed())
 	}
+
+	return objects
 }
