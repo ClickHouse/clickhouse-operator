@@ -60,6 +60,7 @@ func ApplyPodTemplateOverrides(podSpec *corev1.PodSpec, t *v1.PodTemplateSpec) (
 	}
 
 	base.Affinity = mergeAffinity(base.Affinity, t.Affinity)
+	base.TopologySpreadConstraints = mergeTopologySpreadConstraints(base.TopologySpreadConstraints, t.TopologySpreadConstraints)
 
 	if t.SecurityContext != nil {
 		base.SecurityContext = nil
@@ -68,6 +69,7 @@ func ApplyPodTemplateOverrides(podSpec *corev1.PodSpec, t *v1.PodTemplateSpec) (
 	patch := *t
 	patch.Volumes = nil
 	patch.Affinity = nil
+	patch.TopologySpreadConstraints = nil
 
 	mergedSpec, err := patchResource(base, patch, podSchema)
 	if err != nil {
@@ -75,6 +77,38 @@ func ApplyPodTemplateOverrides(podSpec *corev1.PodSpec, t *v1.PodTemplateSpec) (
 	}
 
 	return mergedSpec, nil
+}
+
+// mergeTopologySpreadConstraints replaces a base constraint with the user's one when both share the
+// (topologyKey, whenUnsatisfiable) pair, and appends user constraints with a new pair.
+// Strategic merge would match on that pair and merge the two entries field by field, mixing the
+// operator's labelSelector (e.g. the shard-id label) into the user's constraint.
+func mergeTopologySpreadConstraints(base, patch []corev1.TopologySpreadConstraint) []corev1.TopologySpreadConstraint {
+	if len(patch) == 0 {
+		return base
+	}
+
+	result := make([]corev1.TopologySpreadConstraint, 0, len(base)+len(patch))
+	result = append(result, base...)
+
+	for _, uc := range patch {
+		replaced := false
+
+		for i, bc := range result {
+			if bc.TopologyKey == uc.TopologyKey && bc.WhenUnsatisfiable == uc.WhenUnsatisfiable {
+				result[i] = *uc.DeepCopy()
+				replaced = true
+
+				break
+			}
+		}
+
+		if !replaced {
+			result = append(result, *uc.DeepCopy())
+		}
+	}
+
+	return result
 }
 
 // mergeAffinity appends the scheduling term lists from patch onto base.

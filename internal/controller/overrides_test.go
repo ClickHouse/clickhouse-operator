@@ -7,6 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	v1 "github.com/ClickHouse/clickhouse-operator/api/v1alpha1"
@@ -436,6 +437,95 @@ var _ = Describe("ApplyPodTemplateOverrides", func() {
 			Expect(podSpec.Volumes).To(HaveLen(1))
 			Expect(podSpec.Volumes[0].VolumeSource.EmptyDir).NotTo(BeNil(), "user emptyDir should replace operator configMap")
 			Expect(podSpec.Volumes[0].VolumeSource.ConfigMap).To(BeNil(), "original configMap must be nil")
+		})
+	})
+
+	Describe("TopologySpreadConstraints", func() {
+		operatorZoneConstraint := func() corev1.TopologySpreadConstraint {
+			return corev1.TopologySpreadConstraint{
+				MaxSkew:           1,
+				TopologyKey:       "topology.kubernetes.io/zone",
+				WhenUnsatisfiable: corev1.DoNotSchedule,
+				LabelSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{
+						"app":                     "test-clickhouse",
+						"clickhouse.com/shard-id": "1",
+					},
+				},
+			}
+		}
+
+		It("should keep the operator constraint when the user provides none", func() {
+			podSpec, err := ApplyPodTemplateOverrides(
+				&corev1.PodSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{operatorZoneConstraint()}},
+				&v1.PodTemplateSpec{},
+			)
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(podSpec.TopologySpreadConstraints).To(Equal([]corev1.TopologySpreadConstraint{operatorZoneConstraint()}))
+		})
+
+		It("should replace the operator constraint with the same topologyKey and whenUnsatisfiable", func() {
+			minDomains := int32(3)
+			userConstraint := corev1.TopologySpreadConstraint{
+				MaxSkew:           1,
+				MinDomains:        &minDomains,
+				TopologyKey:       "topology.kubernetes.io/zone",
+				WhenUnsatisfiable: corev1.DoNotSchedule,
+				LabelSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"app": "test-clickhouse"},
+				},
+			}
+
+			podSpec, err := ApplyPodTemplateOverrides(
+				&corev1.PodSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{operatorZoneConstraint()}},
+				&v1.PodTemplateSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{userConstraint}},
+			)
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(podSpec.TopologySpreadConstraints).To(HaveLen(1))
+			Expect(podSpec.TopologySpreadConstraints[0]).To(Equal(userConstraint))
+			Expect(podSpec.TopologySpreadConstraints[0].LabelSelector.MatchLabels).NotTo(HaveKey("clickhouse.com/shard-id"),
+				"operator selector labels must not leak into the user constraint")
+		})
+
+		It("should append a user constraint with a different whenUnsatisfiable", func() {
+			userConstraint := corev1.TopologySpreadConstraint{
+				MaxSkew:           1,
+				TopologyKey:       "topology.kubernetes.io/zone",
+				WhenUnsatisfiable: corev1.ScheduleAnyway,
+				LabelSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"app": "test-clickhouse"},
+				},
+			}
+
+			podSpec, err := ApplyPodTemplateOverrides(
+				&corev1.PodSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{operatorZoneConstraint()}},
+				&v1.PodTemplateSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{userConstraint}},
+			)
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(podSpec.TopologySpreadConstraints).To(Equal([]corev1.TopologySpreadConstraint{operatorZoneConstraint(), userConstraint}))
+		})
+
+		It("should not mutate the user's constraints", func() {
+			user := &v1.PodTemplateSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+				MaxSkew:           2,
+				TopologyKey:       "topology.kubernetes.io/zone",
+				WhenUnsatisfiable: corev1.DoNotSchedule,
+				LabelSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"app": "test-clickhouse"},
+				},
+			}}}
+
+			podSpec, err := ApplyPodTemplateOverrides(
+				&corev1.PodSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{operatorZoneConstraint()}},
+				user,
+			)
+			Expect(err).ToNot(HaveOccurred())
+
+			podSpec.TopologySpreadConstraints[0].LabelSelector.MatchLabels["mutated"] = "true"
+			Expect(user.TopologySpreadConstraints[0].LabelSelector.MatchLabels).NotTo(HaveKey("mutated"))
 		})
 	})
 
