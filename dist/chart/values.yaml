@@ -105,6 +105,22 @@ manager:
       cpu: 10m
       memory: 64Mi
 
+  ## Manager health probes. Override individual fields such as timeoutSeconds
+  ## or failureThreshold. Set a probe to null to disable it.
+  ##
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: 8081
+    initialDelaySeconds: 15
+    periodSeconds: 20
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: 8081
+    initialDelaySeconds: 5
+    periodSeconds: 10
+
   ## Manager pod's affinity
   ##
   affinity:
