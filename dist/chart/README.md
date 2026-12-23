@@ -90,6 +90,8 @@ See [`values.yaml`](https://github.com/ClickHouse/clickhouse-operator/blob/main/
 | `manager.image.repository` | `ghcr.io/clickhouse/clickhouse-operator` | Controller manager image. |
 | `manager.image.tag` | `""` | Image tag. Defaults to the chart `appVersion`. |
 | `manager.resources` | see `values.yaml` | Resource requests and limits of the controller manager. |
+| `manager.livenessProbe` | see `values.yaml` | Manager liveness probe. Set to `null` to disable it. |
+| `manager.readinessProbe` | see `values.yaml` | Manager readiness probe. Set to `null` to disable it. |
 | `global.imageRegistry` | `""` | Registry prefix prepended to every image rendered by the chart. |
 | `rbac.namespaced` | `false` | Use a Role and RoleBinding in the release namespace, not cluster-wide RBAC. |
 | `crd.enabled` | `true` | Install the custom resource definitions with the chart. |
@@ -100,6 +102,17 @@ See [`values.yaml`](https://github.com/ClickHouse/clickhouse-operator/blob/main/
 | `metrics.secure` | `true` | Serve metrics over HTTPS with authentication and authorization. |
 | `prometheus.enabled` | `false` | Create a Prometheus `ServiceMonitor`. Requires the Prometheus Operator. |
 | `networkPolicy.enabled` | `false` | Restrict ingress to the metrics and webhook ports with NetworkPolicies. |
+
+To allow more time for health checks while keeping the default paths, ports and intervals:
+
+```yaml
+manager:
+  livenessProbe:
+    timeoutSeconds: 5
+    failureThreshold: 5
+  readinessProbe:
+    timeoutSeconds: 3
+```
 
 To watch only the release namespace with namespace-scoped RBAC:
 

@@ -128,18 +128,14 @@ spec:
         {{- with .Values.manager.image.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}
+        {{- with .Values.manager.livenessProbe }}
         livenessProbe:
-          httpGet:
-            path: /healthz
-            port: 8081
-          initialDelaySeconds: 15
-          periodSeconds: 20
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.manager.readinessProbe }}
         readinessProbe:
-          httpGet:
-            path: /readyz
-            port: 8081
-          initialDelaySeconds: 5
-          periodSeconds: 10
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
         ports:
         {{- if .Values.webhook.enabled }}
         - containerPort: {{ .Values.webhook.port }}
