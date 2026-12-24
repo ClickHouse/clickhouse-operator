@@ -336,7 +336,14 @@ func clusterConfigGenerator(tmpl *template.Template, r *clickhouseReconciler, id
 	for shard := range r.Cluster.Shards() {
 		hosts := make([]string, r.Cluster.Replicas())
 		for replica := range r.Cluster.Replicas() {
-			hosts[replica] = r.Cluster.InternalHostnameByID(v1.ClickHouseReplicaID{ShardID: shard, Index: replica})
+			peerID := v1.ClickHouseReplicaID{ShardID: shard, Index: replica}
+			if peerID == id {
+				// Use the StatefulSet pod FQDN for the local replica so ClickHouse resolves its
+				// own entry from /etc/hosts instead of hitting CoreDNS during startup.
+				hosts[replica] = r.Cluster.HostnameByID(peerID)
+			} else {
+				hosts[replica] = r.Cluster.InternalHostnameByID(peerID)
+			}
 		}
 
 		clusterHosts[shard] = hosts
