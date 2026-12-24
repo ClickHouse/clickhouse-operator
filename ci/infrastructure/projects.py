@@ -156,7 +156,7 @@ def _image_builders():
     # recipe + component versions and rebuilds the AMI. The full recipe (OS
     # packages, controller runtime, image tests, parent-OS choice) is project-
     # owned in ci/infrastructure/image_builder.py.
-    image_recipe_version = "1.1.0"
+    image_recipe_version = "1.1.1"
     prebuilt_venvs = [
         # The `infrastructure` extra pulls Praktika's runtime deps
         # (boto3/PyJWT/cryptography/requests) automatically; pytest and the
