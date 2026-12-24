@@ -60,7 +60,7 @@ _TRUSTED_DENY_ACCESS_UNTRUSTED = {
 
 # until published in pip
 _PRAKTIKA_PACKAGE_BASE_URL = "https://praktika-artifacts-eu-north-1.s3.amazonaws.com/packages"
-PRAKTIKA_VERSION="0.1.35.dev0+gf397746a4908"
+PRAKTIKA_VERSION="0.1.35.dev0+g4ee7ef4ca32a"
 # The "+" local-version separator must be %2B in the S3 URL (a literal "+" 403s
 # on S3; pip decodes %2B back to "+").
 _VERSION_URL = PRAKTIKA_VERSION.replace("+", "%2B")
@@ -156,7 +156,7 @@ def _image_builders():
     # recipe + component versions and rebuilds the AMI. The full recipe (OS
     # packages, controller runtime, image tests, parent-OS choice) is project-
     # owned in ci/infrastructure/image_builder.py.
-    image_recipe_version = "1.1.1"
+    image_recipe_version = "1.1.2"
     prebuilt_venvs = [
         # The `infrastructure` extra pulls Praktika's runtime deps
         # (boto3/PyJWT/cryptography/requests) automatically; pytest and the
