@@ -663,6 +663,37 @@ def create_image_test_component(
     }
 
 
+def docker_registry_mirror_component(endpoint: str) -> Dict[str, Any]:
+    """Build-phase component that points docker at a DockerHub pull-through cache
+    (Components.DockerProxy) by merging a ``registry-mirrors`` entry into the
+    image's ``/etc/docker/daemon.json``, preserving whatever else is there.
+
+    ``endpoint`` is ``host:port`` (e.g. ``dockerhub-proxy.dockerhub-proxy-zone:5000``).
+    ``insecure-registries`` is required because the proxy serves plain HTTP. The
+    JSON-heavy jq script is base64-wrapped because the image-builder YAML command
+    escaper only escapes double quotes (same technique as the kind-host-setup
+    component). On AMI boot the daemon.json is already in place; a proxy that is
+    down is a best-effort miss, so docker falls back to pulling from DockerHub."""
+    script = f"""#!/usr/bin/env bash
+set -euo pipefail
+f=/etc/docker/daemon.json
+[ -f "$f" ] || echo '{{}}' > "$f"
+tmp=$(mktemp)
+jq '. + {{"registry-mirrors": ["http://{endpoint}"], "insecure-registries": ["{endpoint}"]}}' "$f" > "$tmp"
+mv "$tmp" "$f"
+jq -e '."registry-mirrors"[0] == "http://{endpoint}"' "$f"
+systemctl restart docker || true
+"""
+    b64 = base64.b64encode(script.encode()).decode()
+    return {
+        "name": "docker-registry-mirror",
+        "platform": "Linux",
+        "phase": "build",
+        "description": "Point docker at the DockerHub pull-through cache",
+        "commands": [f"printf '%s' '{b64}' | base64 -d | bash"],
+    }
+
+
 def build_awslinux_image(
     *,
     name: str,

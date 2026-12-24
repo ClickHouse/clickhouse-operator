@@ -10,6 +10,9 @@ import os
 import subprocess
 import sys
 
+from praktika.result import Result
+from praktika.utils import Utils
+
 KIND_VERSION = "v0.33.0"
 # Default node image of KIND_VERSION; bump both together.
 K8S_LATEST = "v1.37.0"
@@ -27,6 +30,22 @@ DIAG_ARCHIVE = "failure-diagnostics.tgz"
 def sh(cmd, check=True, **kwargs):
     print(f"+ {cmd}", flush=True)
     return subprocess.run(cmd, shell=True, check=check, **kwargs)
+
+
+def stage(results, name, func, *args, **kwargs):
+    """Run a setup step, recording it as a timed praktika sub-result appended to
+    ``results``, so the report shows where the pre-suite setup time goes (tool
+    install, `kind create cluster`, image prepull) instead of one opaque bar.
+    On failure, records a FAILed stage and re-raises so the caller's except path
+    still collects diagnostics."""
+    sw = Utils.Stopwatch()
+    try:
+        out = func(*args, **kwargs)
+    except Exception:
+        results.append(Result.create_from(name=name, stopwatch=sw, status=Result.Status.FAIL))
+        raise
+    results.append(Result.create_from(name=name, stopwatch=sw, status=Result.Status.OK))
+    return out
 
 
 def arch():

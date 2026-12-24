@@ -12,37 +12,38 @@ from praktika.settings import Settings
 from ci.infrastructure import image_builder
 
 
-# S3 prefixes the runner instance roles are scoped to. Both the artifact
-# and the report bucket are granted (they are often the same bucket, in
-# which case the duplicate collapses away).
-_PROJECT_S3_PREFIXES = list(
-    dict.fromkeys(
-        [
-            f"{Settings.S3_ARTIFACT_BUCKET}/*",
-            f"{Settings.S3_REPORT_BUCKET}/*",
-        ]
-    )
-)
-
-_TRUSTED_RESOURCES = [
-    f"arn:aws:s3:::{Settings.S3_ARTIFACT_BUCKET}/REFs/*",
-]
-_PR_RESOURCES = [
-    f"arn:aws:s3:::{Settings.S3_ARTIFACT_BUCKET}/PRs/*",
-]
-# Untrusted (pr-*): may read trusted tiers, must not write them (no poisoning).
-_UNTRUSTED_DENY_WRITE_TRUSTED = {
-    "Sid": "DenyUntrustedWriteToTrusted",
-    "Effect": "Deny",
-    "Action": [
-        "s3:PutObject",
-        "s3:PutObjectTagging",
-        "s3:DeleteObject",
-        "s3:AbortMultipartUpload",
-    ],
-    "Resource": _TRUSTED_RESOURCES,
-}
-# Trusted (non-pr): must not read or write PR tiers (no tainted input).
+# Per-trust-tier runner S3 scopes, as positive allow-lists (no Deny carve-outs):
+# a tier simply isn't granted what it must not touch, so the boundary reads off
+# these lists directly. The artifact and report buckets are the same bucket here,
+# so one set of prefixes covers both.
+#
+#   - Untrusted (pr-*) pools run fork PR code: WRITE only their own PRs/ tier +
+#     the shared ci_cache; READ-ONLY the trusted REFs/ tier (restore snapshots)
+#     and runs/ (poll state.json). They are NOT granted REFs/ write (can't poison
+#     a trusted run), runs/ write (can't forge orchestrator state), or the
+#     DockerProxy's zot/ mirror cache (can't poison images consumed by trusted
+#     jobs) -- none are in their allow-list.
+#   - Trusted (non-pr) pools run push/main: WRITE REFs/ + ci_cache; READ-ONLY
+#     runs/. Not granted PRs/ -- but the bucket is public-read (report viewer), so
+#     omitting PRs/ from the identity allow-list is NOT enough: the public bucket
+#     policy would still authorize an authenticated GetObject of a PR artifact.
+#     Trusted pools therefore ALSO carry an explicit Deny on PRs/ (below) so they
+#     cannot consume untrusted artifacts (e.g. a PR-authored go-env bundle).
+#
+# Untrusted pools need no Deny: public grants read, not write, so writes to
+# REFs//runs/ are blocked by omission; reading REFs/ read-only is intended.
+# zot/ (the DockerProxy registry cache) is intentionally in NO runner list: only
+# the proxy instance role writes it, and runners consume the mirror over HTTP.
+_B = Settings.S3_ARTIFACT_BUCKET
+_UNTRUSTED_RUNNER_S3_PREFIXES = [f"{_B}/PRs", f"{_B}/ci_cache"]
+_UNTRUSTED_RUNNER_S3_PREFIXES_READONLY = [f"{_B}/REFs", f"{_B}/runs"]
+_TRUSTED_RUNNER_S3_PREFIXES = [f"{_B}/REFs", f"{_B}/ci_cache"]
+_TRUSTED_RUNNER_S3_PREFIXES_READONLY = [f"{_B}/runs"]
+# Explicit Deny on the PRs/ (untrusted) tier for TRUSTED pools. Required because
+# the bucket is public-read: a positive allow-list that just omits PRs/ cannot
+# stop a trusted role's authenticated GetObject of a public PR object; only a Deny
+# (or a non-public prefix) can. Untrusted pools don't get this -- reading their own
+# PRs/ tier and the trusted REFs/ tier read-only is intended.
 _TRUSTED_DENY_ACCESS_UNTRUSTED = {
     "Sid": "DenyTrustedAccessToUntrusted",
     "Effect": "Deny",
@@ -54,7 +55,7 @@ _TRUSTED_DENY_ACCESS_UNTRUSTED = {
         "s3:DeleteObject",
         "s3:AbortMultipartUpload",
     ],
-    "Resource": _PR_RESOURCES,
+    "Resource": [f"arn:aws:s3:::{_B}/PRs/*"],
 }
 
 
@@ -68,6 +69,30 @@ _PRAKTIKA_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika-{_VERSION_URL}-py3-none-
 _PRAKTIKA_CONTROLLER_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika_controller-{_VERSION_URL}-py3-none-any.whl"
 
 _NODE_MAJOR = "20"
+
+
+# Dedicated DockerHub pull-through cache (Components.DockerProxy: one zot instance
+# backed by S3). Runners reach it in the project VPC via a praktika-owned private
+# zone and use it as their docker registry-mirror (baked into the runner image,
+# see _image_builders). Modeled on clickhouse-private's docker_proxy, but stores
+# under the /zot prefix of this project's artifact bucket (per `use artifact
+# bucket`) and reuses the shared robotclickhouse read-only PAT SSM parameter.
+_DOCKER_MIRROR_ZONE = "ci.internal"
+_DOCKER_MIRROR_HOST = f"dockerhub-proxy.{_DOCKER_MIRROR_ZONE}"
+_DOCKER_MIRROR_ENDPOINT = f"{_DOCKER_MIRROR_HOST}:5000"
+_DOCKER_PROXY = Components.DockerProxy(
+    # Small Graviton box: this repo's proxy load is light (two ClickHouse images,
+    # a handful of concurrent compat/e2e jobs) and redirect_blob_url offloads the
+    # multi-GB layer bytes straight to S3, so the instance only fronts manifests +
+    # 307 redirects. No need for the network-optimized c7gn.xlarge the high-load
+    # clickhouse-private proxy uses, nor the c7g.large default.
+    instance_type="c7g.medium",
+    s3_bucket=Settings.S3_ARTIFACT_BUCKET,
+    s3_region=Settings.AWS_REGION,
+    dockerhub_pat_ssm="/ci/docker/robotclickhouse-readonly-token",
+    dns_zone=_DOCKER_MIRROR_ZONE,
+    dns_record=_DOCKER_MIRROR_HOST,
+)
 
 
 def _doc_lint_tools_component():
@@ -181,6 +206,10 @@ def _image_builders():
         _doc_lint_tools_component(),
         # Build-phase: prep host for kind (classic image store + inotify limits).
         _kind_host_setup_component(),
+        # Build-phase: point docker at the DockerHub pull-through cache (the
+        # component's own `jq -e` self-check fails the build if the mirror is not
+        # written, so no separate test-phase assertion is needed).
+        image_builder.docker_registry_mirror_component(_DOCKER_MIRROR_ENDPOINT),
         # Test-phase: validate the image after build.
         image_builder.create_image_test_component(
             name="project-image-test",
@@ -274,13 +303,23 @@ _ORCHESTRATOR_BEDROCK_IAM_STATEMENT = {
 }
 
 
-def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve=0, extra_iam=None):
+def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve=0, extra_iam=None, volume_size_gb=100):
     """A job runner pool. `untrusted=True` pools back the PR (pr-*) fleet and get
-    the untrusted S3 trust-deny; the rest back trusted main/dispatch runs."""
-    trust_deny = (
-        _UNTRUSTED_DENY_WRITE_TRUSTED if untrusted else _TRUSTED_DENY_ACCESS_UNTRUSTED
+    the untrusted positive S3 allow-list (write own PRs/ tier + ci_cache, read-only
+    REFs//runs/); the rest back trusted main/dispatch runs (write REFs/)."""
+    s3_rw = _UNTRUSTED_RUNNER_S3_PREFIXES if untrusted else _TRUSTED_RUNNER_S3_PREFIXES
+    s3_ro = (
+        _UNTRUSTED_RUNNER_S3_PREFIXES_READONLY
+        if untrusted
+        else _TRUSTED_RUNNER_S3_PREFIXES_READONLY
     )
-    iam_statements = [trust_deny] + list(extra_iam or [])
+    # Trusted pools carry an explicit Deny on the PRs/ tier (the bucket is
+    # public-read, so the positive allow-list alone can't block an authenticated
+    # read of a public PR object).
+    iam_statements = list(extra_iam or [])
+    if not untrusted:
+        iam_statements.append(_TRUSTED_DENY_ACCESS_UNTRUSTED)
+    ext = {"iam_statements": iam_statements} if iam_statements else {}
     return Components.RunnerPool(
         name=name,
         instance_type=instance_type,
@@ -288,16 +327,23 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
         size=0,
         max_size=50,
         capacity_reserve=capacity_reserve,
-        volume_size_gb=100,
+        volume_size_gb=volume_size_gb,
+        # Job setup is IO-bound (unpacking the ~1.3 GB go-env bundle, docker image
+        # loads into kind), so lift the gp3 root volume well above its 125 MiB/s /
+        # 3000 IOPS baseline. Throughput is capped at IOPS/4 by AWS, so 750 MiB/s
+        # needs >= 3000 IOPS. Instance size is unchanged.
+        volume_iops=4000,
+        volume_throughput=750,
         image_builder=_IMAGE_BUILDERS_BY_NAME[image_builder],
         allowed_ssm_parameters=[],
         allowed_secrets=[],
-        allowed_s3_prefixes=_PROJECT_S3_PREFIXES,
+        allowed_s3_prefixes=list(s3_rw),
+        allowed_s3_prefixes_readonly=list(s3_ro),
         allow_all_ssm_parameters=False,
         allow_all_secrets=False,
         allow_all_s3_prefixes=False,
         allow_ssm_debug=False,
-        ext={"iam_statements": iam_statements},
+        ext=ext,
     )
 
 
@@ -310,11 +356,14 @@ _RUNNER_POOLS = [
     _runner_pool("arm-2cpu-4g", "c7g.large", _ARM, untrusted=False),
     _runner_pool("amd-2cpu-4g", "c7a.large", _AMD, untrusted=False),
     _runner_pool("arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=False),
-    _runner_pool("amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=False),
+    # The amd-8cpu-16g pools run the Docker/Kind jobs (compat-e2e, e2e, bundle):
+    # docker image layers + kind node images + ClickHouse images fill the disk, so
+    # give them +20% root volume (100 -> 120 GB).
+    _runner_pool("amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=False, volume_size_gb=120),
     _runner_pool("pr-arm-2cpu-4g", "c7g.large", _ARM, untrusted=True, capacity_reserve=2),
     _runner_pool("pr-amd-2cpu-4g", "c7a.large", _AMD, untrusted=True, capacity_reserve=2),
     _runner_pool("pr-arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=True),
-    _runner_pool("pr-amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=True),
+    _runner_pool("pr-amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=True, volume_size_gb=120),
     _runner_pool(
         "pr-arm-2cpu-4g-bedrock", "c7g.large", _ARM, untrusted=True,
         extra_iam=[_CODE_REVIEW_BEDROCK_IAM_STATEMENT],
@@ -343,6 +392,7 @@ PROJECTS = [
         report_pages=[Components.report_page_config],
         image_builders=_IMAGE_BUILDERS,
         github_token_minters=[_GH_TOKEN_MINTER],
+        docker_proxy=_DOCKER_PROXY,
         orchestrator_pool=Components.OrchestratorPool(
             instance_type="t4g.xlarge",
             scaling=Components.OrchestratorPool.Scaling.Auto,

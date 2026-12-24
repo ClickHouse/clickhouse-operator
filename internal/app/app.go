@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -104,6 +105,11 @@ func New(components Components, settings Settings) (ctrl.Manager, error) {
 		LeaderElectionID:              "d4ceba06.clickhouse.com",
 		LeaderElectionReleaseOnCancel: true,
 		GracefulShutdownTimeout:       &timeout,
+	}
+
+	if settings.EnableFilteredCache {
+		mgrOptions.Cache.ByObject = cacheByObject()
+		mgrOptions.Client.Cache = &client.CacheOptions{DisableFor: uncachedObjects()}
 	}
 
 	if len(settings.WatchNamespace) > 0 {
