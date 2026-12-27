@@ -35,6 +35,9 @@ const (
 	testTag   = "test"
 	testImage = testRepo + ":" + testTag
 
+	// Starting with 96.8.0, the Alertmanager CRD uses CEL quantity(), unavailable on Kubernetes 1.28.
+	kubePrometheusStackVersion = "96.7.0"
+
 	reportDir = "report"
 )
 
@@ -86,6 +89,7 @@ var _ = BeforeSuite(func(ctx context.Context) {
 	Expect(testutil.MustRun(ctx, "helm",
 		"upgrade", "--install", "prometheus", "-n", "prometheus", "--create-namespace",
 		"oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack",
+		"--version", kubePrometheusStackVersion,
 		"--set", "alertmanager.enabled=false",
 		"--set", "pushgateway.enabled=false",
 		"--set", "nodeExporter.enabled=false",
