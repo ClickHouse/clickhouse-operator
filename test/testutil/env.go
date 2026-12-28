@@ -7,6 +7,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,6 +26,10 @@ type Env struct {
 	Client client.Client
 	Config *rest.Config
 	Dialer controllerutil.DialContextFunc
+
+	// CacheLabelSelector scopes a manager/cache to the objects of this Ginkgo process.
+	// The suite passes it to app.New so each parallel process only reconciles its own clusters.
+	CacheLabelSelector labels.Selector
 
 	cacheOnce sync.Once
 	cache     cache.Cache

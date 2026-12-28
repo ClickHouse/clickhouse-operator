@@ -20,7 +20,7 @@ make docker-build           # Build Docker image
 make test                   # Unit tests (excludes e2e and deploy tests). Uses `envtest` with Ginkgo.
 make test-ci                # CI tests with coverage (cover.out), race detection, JUnit report
 make fuzz                   # Fuzz tests for keeper and clickhouse spec validation
-make test-e2e               # Full e2e tests (requires Kind cluster, 30m timeout)
+make test-e2e               # Full e2e tests, parallel (requires Kind cluster, 30m timeout). E2E_PROCS=N sets procs (default 4).
 make test-keeper-e2e        # Keeper-only e2e tests (--ginkgo.label-filter keeper)
 make test-clickhouse-e2e    # ClickHouse-only e2e tests (--ginkgo.label-filter clickhouse)
 make test-compat-e2e        # Compatibility smoke tests across ClickHouse versions
@@ -70,6 +70,13 @@ Kind cluster configuration at `ci/kind-cluster.config` creates 1 control-plane +
 ```bash
 kind create cluster --config ci/kind-cluster.config
 ```
+
+`make test-e2e` runs the suite across `E2E_PROCS` parallel Ginkgo processes (default 4) via the
+`ginkgo` CLI. Each process starts its own operator manager scoped — via a per-process label the
+test client stamps on every created object — to only the clusters it creates, so processes never
+reconcile each other's resources. Shared, cluster-scoped setup (CRDs, cert-manager, the admission
+policy, image preload) runs once on process 1 (`SynchronizedBeforeSuite`). Lower `E2E_PROCS` if a
+run exhausts the Kind node's memory or specs time out under load.
 
 ### CRD Compatibility
 ```bash
