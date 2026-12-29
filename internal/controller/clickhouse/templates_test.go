@@ -377,6 +377,28 @@ var _ = Describe("TopologySpreadConstraints", func() {
 		Expect(podSpec2.TopologySpreadConstraints[0].LabelSelector.MatchLabels).To(HaveKeyWithValue("clickhouse.com/shard-id", "2"))
 	})
 
+	It("should let a user zone constraint replace the generated one instead of being merged into it", func() {
+		cluster := newCluster("topology.kubernetes.io/zone", nil)
+		cluster.Spec.PodTemplate.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+			MaxSkew:           1,
+			MinDomains:        int32p(3),
+			TopologyKey:       "topology.kubernetes.io/zone",
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"app": cluster.SpecificName()},
+			},
+		}}
+		r := &clickhouseReconciler{Cluster: cluster}
+
+		podSpec, err := templatePodSpec(r, v1.ClickHouseReplicaID{ShardID: 1})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(podSpec.TopologySpreadConstraints).To(HaveLen(1))
+		tsc := podSpec.TopologySpreadConstraints[0]
+		Expect(tsc.LabelSelector.MatchLabels).To(Equal(map[string]string{"app": cluster.SpecificName()}))
+		Expect(tsc.LabelSelector.MatchLabels).NotTo(HaveKey("clickhouse.com/shard-id"))
+		Expect(*tsc.MinDomains).To(BeEquivalentTo(3))
+	})
+
 	It("should co-locate with Keeper pods only when the operator manages Keeper", func() {
 		r := &clickhouseReconciler{Cluster: newCluster("topology.kubernetes.io/zone", nil)}
 		podSpec, err := templatePodSpec(r, v1.ClickHouseReplicaID{})
