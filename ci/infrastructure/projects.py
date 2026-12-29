@@ -240,7 +240,7 @@ def _image_builders():
             controller_package=_PRAKTIKA_CONTROLLER_WHL,
             prebuilt_venvs=prebuilt_venvs,
             components=custom_components,
-            instance_types=["c7g.2xlarge"],
+            instance_types=["c8g.2xlarge"],
         ),
         image_builder.build_ubuntu_image(
             name="ci-x86_64-image",
@@ -248,7 +248,7 @@ def _image_builders():
             controller_package=_PRAKTIKA_CONTROLLER_WHL,
             prebuilt_venvs=prebuilt_venvs,
             components=custom_components,
-            instance_types=["c7i.2xlarge"],
+            instance_types=["c8i.2xlarge"],
         ),
     ]
     for builder in builders:
@@ -353,19 +353,19 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
 # is PR-only, so the bedrock grant lives only on the untrusted bedrock pool.
 _ARM, _AMD = "ci-arm64-image", "ci-x86_64-image"
 _RUNNER_POOLS = [
-    _runner_pool("arm-2cpu-4g", "c7g.large", _ARM, untrusted=False),
+    _runner_pool("arm-2cpu-4g", "c8g.large", _ARM, untrusted=False),
     _runner_pool("amd-2cpu-4g", "c7a.large", _AMD, untrusted=False),
-    _runner_pool("arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=False),
+    _runner_pool("arm-8cpu-16g", "c8g.2xlarge", _ARM, untrusted=False),
     # The amd-8cpu-16g pools run the Docker/Kind jobs (compat-e2e, e2e, bundle):
     # docker image layers + kind node images + ClickHouse images fill the disk, so
     # give them +20% root volume (100 -> 120 GB).
     _runner_pool("amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=False, volume_size_gb=120),
-    _runner_pool("pr-arm-2cpu-4g", "c7g.large", _ARM, untrusted=True, capacity_reserve=2),
+    _runner_pool("pr-arm-2cpu-4g", "c8g.large", _ARM, untrusted=True, capacity_reserve=2),
     _runner_pool("pr-amd-2cpu-4g", "c7a.large", _AMD, untrusted=True, capacity_reserve=2),
-    _runner_pool("pr-arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=True),
+    _runner_pool("pr-arm-8cpu-16g", "c8g.2xlarge", _ARM, untrusted=True),
     _runner_pool("pr-amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=True, volume_size_gb=120),
     _runner_pool(
-        "pr-arm-2cpu-4g-bedrock", "c7g.large", _ARM, untrusted=True,
+        "pr-arm-2cpu-4g-bedrock", "c8g.large", _ARM, untrusted=True,
         extra_iam=[_CODE_REVIEW_BEDROCK_IAM_STATEMENT],
     ),
 ]
