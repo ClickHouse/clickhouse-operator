@@ -61,7 +61,7 @@ _TRUSTED_DENY_ACCESS_UNTRUSTED = {
 
 # until published in pip
 _PRAKTIKA_PACKAGE_BASE_URL = "https://praktika-artifacts-eu-north-1.s3.amazonaws.com/packages"
-PRAKTIKA_VERSION="0.1.35.dev0+g4ee7ef4ca32a"
+PRAKTIKA_VERSION="0.1.35.dev0+g7aba2997b478"
 # The "+" local-version separator must be %2B in the S3 URL (a literal "+" 403s
 # on S3; pip decodes %2B back to "+").
 _VERSION_URL = PRAKTIKA_VERSION.replace("+", "%2B")
@@ -181,7 +181,7 @@ def _image_builders():
     # recipe + component versions and rebuilds the AMI. The full recipe (OS
     # packages, controller runtime, image tests, parent-OS choice) is project-
     # owned in ci/infrastructure/image_builder.py.
-    image_recipe_version = "1.1.2"
+    image_recipe_version = "1.1.3"
     prebuilt_venvs = [
         # The `infrastructure` extra pulls Praktika's runtime deps
         # (boto3/PyJWT/cryptography/requests) automatically; pytest and the
@@ -240,7 +240,7 @@ def _image_builders():
             controller_package=_PRAKTIKA_CONTROLLER_WHL,
             prebuilt_venvs=prebuilt_venvs,
             components=custom_components,
-            instance_types=["c7g.2xlarge"],
+            instance_types=["c8g.2xlarge"],
         ),
         image_builder.build_ubuntu_image(
             name="ci-x86_64-image",
@@ -248,7 +248,7 @@ def _image_builders():
             controller_package=_PRAKTIKA_CONTROLLER_WHL,
             prebuilt_venvs=prebuilt_venvs,
             components=custom_components,
-            instance_types=["c7i.2xlarge"],
+            instance_types=["c8i.2xlarge"],
         ),
     ]
     for builder in builders:
@@ -353,19 +353,19 @@ def _runner_pool(name, instance_type, image_builder, untrusted, capacity_reserve
 # is PR-only, so the bedrock grant lives only on the untrusted bedrock pool.
 _ARM, _AMD = "ci-arm64-image", "ci-x86_64-image"
 _RUNNER_POOLS = [
-    _runner_pool("arm-2cpu-4g", "c7g.large", _ARM, untrusted=False),
+    _runner_pool("arm-2cpu-4g", "c8g.large", _ARM, untrusted=False),
     _runner_pool("amd-2cpu-4g", "c7a.large", _AMD, untrusted=False),
-    _runner_pool("arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=False),
+    _runner_pool("arm-8cpu-16g", "c8g.2xlarge", _ARM, untrusted=False),
     # The amd-8cpu-16g pools run the Docker/Kind jobs (compat-e2e, e2e, bundle):
     # docker image layers + kind node images + ClickHouse images fill the disk, so
     # give them +20% root volume (100 -> 120 GB).
     _runner_pool("amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=False, volume_size_gb=120),
-    _runner_pool("pr-arm-2cpu-4g", "c7g.large", _ARM, untrusted=True, capacity_reserve=2),
+    _runner_pool("pr-arm-2cpu-4g", "c8g.large", _ARM, untrusted=True, capacity_reserve=2),
     _runner_pool("pr-amd-2cpu-4g", "c7a.large", _AMD, untrusted=True, capacity_reserve=2),
-    _runner_pool("pr-arm-8cpu-16g", "c7g.2xlarge", _ARM, untrusted=True),
+    _runner_pool("pr-arm-8cpu-16g", "c8g.2xlarge", _ARM, untrusted=True),
     _runner_pool("pr-amd-8cpu-16g", "c7a.2xlarge", _AMD, untrusted=True, volume_size_gb=120),
     _runner_pool(
-        "pr-arm-2cpu-4g-bedrock", "c7g.large", _ARM, untrusted=True,
+        "pr-arm-2cpu-4g-bedrock", "c8g.large", _ARM, untrusted=True,
         extra_iam=[_CODE_REVIEW_BEDROCK_IAM_STATEMENT],
     ),
 ]
