@@ -359,6 +359,41 @@ var _ = Describe("ClickHouseCluster Webhook", func() {
 			Expect(warnings).NotTo(ContainElement(ContainSubstring("users config parser ignores")))
 		})
 
+		It("Should warn when the container image pins by the mutable latest tag", func(ctx context.Context) {
+			By("Warning on the defaulted (empty) tag")
+
+			cluster := chCluster.DeepCopy()
+			cluster.Name = "test-validate-defaulted-tag"
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(warnings).To(ContainElement(ContainSubstring("containerTemplate.image: container image uses the mutable 'latest' tag")))
+
+			By("Warning on an explicit latest tag")
+
+			cluster = chCluster.DeepCopy()
+			cluster.Name = "test-validate-latest-tag"
+			cluster.Spec.ContainerTemplate.Image = chv1.ContainerImage{
+				Repository: "docker.io/clickhouse/clickhouse-server",
+				Tag:        "latest",
+			}
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(warnings).To(ContainElement(ContainSubstring("containerTemplate.image: container image uses the mutable 'latest' tag")))
+		})
+
+		It("Should not warn when the container image is pinned", func(ctx context.Context) {
+			cluster := chCluster.DeepCopy()
+			cluster.Name = "test-validate-pinned-tag"
+			cluster.Spec.ContainerTemplate.Image = chv1.ContainerImage{
+				Repository: "docker.io/clickhouse/clickhouse-server",
+				Tag:        "26.3.11.10",
+			}
+
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(warnings).NotTo(ContainElement(ContainSubstring("mutable 'latest' tag")))
+		})
+
 		It("Should warn when extraConfig and extraReloadableConfig set the same section", func(ctx context.Context) {
 			cluster := chCluster.DeepCopy()
 			cluster.Spec.Settings.ExtraConfig = runtime.RawExtension{
