@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -78,21 +79,24 @@ func (w *KeeperClusterWebhook) validateImpl(obj *chv1.KeeperCluster) (admission.
 	w.Log.Debug("Validating spec", "name", obj.Name, "namespace", obj.Namespace)
 
 	var (
-		warns admission.Warnings
-		errs  []error
+		errs []error
 	)
 
 	if err := obj.Spec.PodDisruptionBudget.Validate(); err != nil {
 		errs = append(errs, err)
 	}
 
-	warns, volumeErrs := validateVolumes(
+	volumeWarns, volumeErrs := validateVolumes(
 		obj.Spec.PodTemplate.Volumes,
 		obj.Spec.ContainerTemplate.VolumeMounts,
 		internal.ReservedKeeperVolumeNames,
 		internal.KeeperDataPath,
 		obj.Spec.DataVolumeClaimSpec != nil,
 	)
+	warns := slices.Concat(volumeWarns, warnMutableImageTags(map[string]string{
+		"containerTemplate.image": obj.Spec.ContainerTemplate.Image.Tag,
+	}))
+
 	errs = append(errs, volumeErrs...)
 
 	if err := obj.Spec.Settings.TLS.Validate(); err != nil {

@@ -106,6 +106,11 @@ func (w *ClickHouseClusterWebhook) validateImpl(obj *chv1.ClickHouseCluster) (ad
 		errs  []error
 	)
 
+	// Runs after Default(), so an empty tag has been resolved to the default ('latest').
+	warns = append(warns, warnMutableImageTags(map[string]string{
+		"containerTemplate.image": obj.Spec.ContainerTemplate.Image.Tag,
+	})...)
+
 	if err := obj.Spec.Settings.TLS.Validate(); err != nil {
 		errs = append(errs, err)
 	}

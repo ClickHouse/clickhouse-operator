@@ -178,6 +178,41 @@ var _ = Describe("KeeperCluster Webhook", func() {
 			Expect(warnings).To(ContainElement(ContainSubstring("no volume is mounted at the data path")))
 		})
 
+		It("Should warn when the container image pins by the mutable latest tag", func(ctx context.Context) {
+			cluster := &chv1.KeeperCluster{ObjectMeta: *meta.DeepCopy()}
+			cluster.Name = "test-keeper-validate-defaulted-tag"
+
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(warnings).To(ContainElement(ContainSubstring("containerTemplate.image: container image uses the mutable 'latest' tag")))
+		})
+
+		It("Should warn on an explicit latest tag", func(ctx context.Context) {
+			cluster := &chv1.KeeperCluster{ObjectMeta: *meta.DeepCopy()}
+			cluster.Name = "test-keeper-validate-latest-tag"
+			cluster.Spec.ContainerTemplate.Image = chv1.ContainerImage{
+				Repository: "docker.io/clickhouse/clickhouse-keeper",
+				Tag:        "latest",
+			}
+
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(warnings).To(ContainElement(ContainSubstring("containerTemplate.image: container image uses the mutable 'latest' tag")))
+		})
+
+		It("Should not warn when the container image is pinned", func(ctx context.Context) {
+			cluster := &chv1.KeeperCluster{ObjectMeta: *meta.DeepCopy()}
+			cluster.Name = "test-keeper-validate-pinned-tag"
+			cluster.Spec.ContainerTemplate.Image = chv1.ContainerImage{
+				Repository: "docker.io/clickhouse/clickhouse-keeper",
+				Tag:        "26.8.64.6",
+			}
+
+			Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+			deferCleanup(cluster)
+			Expect(warnings).NotTo(ContainElement(ContainSubstring("mutable 'latest' tag")))
+		})
+
 		It("Should check that data volume cannot be added after creation", func(ctx context.Context) {
 			cluster := chv1.KeeperCluster{
 				ObjectMeta: meta,
